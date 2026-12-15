@@ -3862,8 +3862,8 @@ TEST(tslsp_type_budget_windows_and_exhaustion) {
 
     cbm_setenv("CBM_TS_TYPE_BUDGET", "1", 1);
     const char *src = "function f(a: VeryLongParameterType, b: Foo): Result { return b; }\n";
-    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_TYPESCRIPT, "p",
-                                        "test.ts", 0, NULL, NULL);
+    CBMFileResult *r =
+        cbm_extract_file(src, (int)strlen(src), CBM_LANG_TYPESCRIPT, "p", "test.ts", 0, NULL, NULL);
     int64_t exhausted = cbm_ts_lsp_test_budget_remaining();
     if (saved) {
         cbm_setenv("CBM_TS_TYPE_BUDGET", saved, 1);

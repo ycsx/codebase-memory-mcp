@@ -4012,7 +4012,9 @@ TEST(cypher_with_count_global_optional_null) {
 
 TEST(cypher_count_missing_and_empty_properties) {
     cbm_store_t *s = setup_cypher_store();
-    cbm_node_t n = {.project = "test", .label = "Function", .name = "AlsoEmpty",
+    cbm_node_t n = {.project = "test",
+                    .label = "Function",
+                    .name = "AlsoEmpty",
                     .qualified_name = "test.AlsoEmpty",
                     .properties_json = "{\"empty\":\"\",\"nil\":null,\"zero\":0}"};
     ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
@@ -4041,10 +4043,11 @@ TEST(cypher_count_case_star_and_virtual_binding) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
     ASSERT_EQ(cbm_cypher_execute(s,
-              "MATCH (f:Function) WITH f.name AS alias "
-              "RETURN count(alias), count(DISTINCT alias), "
-              "count(CASE WHEN alias = 'HandleOrder' THEN 1 END), count(*)",
-              "test", 0, &r), 0);
+                                 "MATCH (f:Function) WITH f.name AS alias "
+                                 "RETURN count(alias), count(DISTINCT alias), "
+                                 "count(CASE WHEN alias = 'HandleOrder' THEN 1 END), count(*)",
+                                 "test", 0, &r),
+              0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "4");
     ASSERT_STR_EQ(r.rows[0][1], "4");
@@ -4087,9 +4090,11 @@ TEST(cypher_where_string_function_tokens) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
     int rc = cbm_cypher_execute(
-        s, "MATCH (f:Function) WHERE toLower(f.name) = 'handleorder' "
-           "AND toUpper(f.name) = 'HANDLEORDER' AND toString(f.name) = 'HandleOrder' "
-           "RETURN f.name", "test", 0, &r);
+        s,
+        "MATCH (f:Function) WHERE toLower(f.name) = 'handleorder' "
+        "AND toUpper(f.name) = 'HANDLEORDER' AND toString(f.name) = 'HandleOrder' "
+        "RETURN f.name",
+        "test", 0, &r);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
@@ -4100,20 +4105,27 @@ TEST(cypher_where_string_function_tokens) {
 
 TEST(cypher_count_distinct_uses_entity_identity) {
     cbm_store_t *s = setup_cypher_store();
-    cbm_node_t same = {.project = "test", .label = "Function", .name = "HandleOrder",
-                       .qualified_name = "test.other.HandleOrder", .file_path = "other.go"};
+    cbm_node_t same = {.project = "test",
+                       .label = "Function",
+                       .name = "HandleOrder",
+                       .qualified_name = "test.other.HandleOrder",
+                       .file_path = "other.go"};
     ASSERT(cbm_store_upsert_node(s, &same) > 0);
     cbm_cypher_result_t r = {0};
-    int rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN count(DISTINCT f), "
-                                   "count(DISTINCT f.name)", "test", 0, &r);
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (f:Function) RETURN count(DISTINCT f), "
+                                "count(DISTINCT f.name)",
+                                "test", 0, &r);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "5");
     ASSERT_STR_EQ(r.rows[0][1], "4");
     cbm_cypher_result_free(&r);
 
-    rc = cbm_cypher_execute(s, "MATCH (a)-[r:CALLS]->(b) WITH count(DISTINCT r) AS edges, "
-                               "count(DISTINCT a) AS callers RETURN edges, callers", "test", 0, &r);
+    rc = cbm_cypher_execute(s,
+                            "MATCH (a)-[r:CALLS]->(b) WITH count(DISTINCT r) AS edges, "
+                            "count(DISTINCT a) AS callers RETURN edges, callers",
+                            "test", 0, &r);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "3");

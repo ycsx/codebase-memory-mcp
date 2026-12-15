@@ -4652,19 +4652,18 @@ TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
 }
 
 TEST(extract_js_bare_calls_follow_nearest_scope) {
-    CBMFileResult *r = extract(
-        "function run(cb) {\n"
-        "  cb();\n"
-        "  { const cb = () => 1; cb(); }\n"
-        "  const inner = () => { cb(); obj.cb(); };\n"
-        "  { let action = makeAction(); action(); }\n"
-        "  action();\n"
-        "  if (ok) { var late = factory(); }\n"
-        "  late();\n"
-        "  const f = handler => handler();\n"
-        "}\n"
-        "function other() { cb(); late(); }\n",
-        CBM_LANG_JAVASCRIPT, "t", "nested.js");
+    CBMFileResult *r = extract("function run(cb) {\n"
+                               "  cb();\n"
+                               "  { const cb = () => 1; cb(); }\n"
+                               "  const inner = () => { cb(); obj.cb(); };\n"
+                               "  { let action = makeAction(); action(); }\n"
+                               "  action();\n"
+                               "  if (ok) { var late = factory(); }\n"
+                               "  late();\n"
+                               "  const f = handler => handler();\n"
+                               "}\n"
+                               "function other() { cb(); late(); }\n",
+                               CBM_LANG_JAVASCRIPT, "t", "nested.js");
     ASSERT_NOT_NULL(r);
     int matched = 0;
     const bool expected[] = {true, false, true, true, false, true, true, false, false};
