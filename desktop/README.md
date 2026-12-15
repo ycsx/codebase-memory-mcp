@@ -38,6 +38,24 @@ npm start
 
 使用这个地址时，桌面服务需要保持运行。如需恢复独立 stdio 模式，可以停止桌面服务，然后运行独立 CLI 的 `install -y` 并重启客户端。
 
+### Windows 任务管理器里有多个同名进程
+
+在“详细信息”中打开“命令行”和“PID”列，或用下面的只读命令按角色查看进程。命令只输出角色和进程号，避免打印索引参数中的仓库路径。
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='codebase-memory-mcp.exe'" |
+    Select-Object ProcessId, ParentProcessId, @{Name='Role'; Expression={
+        if ($_.CommandLine -match '--index-worker') { 'index worker' }
+        elseif ($_.CommandLine -match '\bconsole\b') { 'desktop console' }
+        elseif ($_.CommandLine -match '\bserve\b') { 'HTTP server' }
+        else { 'stdio or CLI' }
+    }}
+```
+
+- 桌面窗口的 PID 应与 `desktop console` 一致。Codex 使用 `/mcp` 时，每个会话独立握手，共用这个后端。
+- 索引和监听刷新会短暂启动 `index worker`。日志里的 `index.supervisor.spawn` 会记录工作进程 PID，结束时有 `index.supervisor.reap`。Windows 会在主管进程退出时回收它启动的索引进程树。
+- 如果空闲时仍有多个由 Codex 直接启动的 stdio 进程，请检查生效的 `[mcp_servers.codebase-memory-mcp]` 是否仍用 `command`。迁移到桌面服务后，旧会话需要重连。自定义启动参数会保留，独立 stdio 连接各有自己的进程。
+
 ## 测试与检查
 
 ```powershell

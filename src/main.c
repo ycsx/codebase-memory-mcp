@@ -49,6 +49,7 @@ enum {
 #include "foundation/win_utf8.h" /* cbm_wide_to_utf8 — Windows UTF-8 argv (#423/#20); no-op on POSIX */
 #ifdef _WIN32
 #include <shellapi.h> /* CommandLineToArgvW — not pulled in by windows.h under WIN32_LEAN_AND_MEAN */
+#include <tlhelp32.h>
 #endif
 #include "ui/config.h"
 #include "ui/http_server.h"
@@ -77,10 +78,7 @@ static cbm_mcp_http_server_t *g_mcp_http_server = NULL;
 static atomic_int g_shutdown = 0;
 
 /* Idempotent shutdown: cancels the active pipeline, stops background servers,
- * and closes stdin to unblock the MCP read loop. Invoked from the signal
- * handler and from the parent-death watchdog, hence the atomic_exchange guard
- * so the body runs at most once. Body is async-signal-safe (only atomic stores
- * and stop calls that themselves only set atomics). */
+ * and closes stdin to unblock the MCP read loop. */
 static void request_shutdown(void) {
     if (atomic_exchange(&g_shutdown, 1)) {
         return; /* already shutting down */
@@ -124,7 +122,8 @@ static void setup_signal_handlers(void);
  * otherwise linger forever blocked on stdin. POSIX has no portable "notify on
  * parent death" primitive (PR_SET_PDEATHSIG is Linux-only), so we poll getppid:
  * once the parent dies the process is reparented (ppid changes, typically to 1)
- * and we shut down. Windows is unaffected (job objects handle this) — #ifndef. */
+ * and we shut down. A Windows client need not use a job object, so watch
+ * its process handle even if another process still holds the pipe open. */
 
 #ifndef _WIN32
 static void *parent_watchdog_thread(void *arg) {
@@ -145,6 +144,66 @@ static void *parent_watchdog_thread(void *arg) {
         }
     }
     return NULL;
+}
+#else
+typedef struct {
+    HANDLE process;
+    HANDLE wait;
+} parent_watchdog_t;
+
+static void CALLBACK stdio_parent_exited(void *arg, BOOLEAN timed_out) {
+    (void)arg;
+    if (!timed_out) {
+        /* The client is gone. Avoid CRT cleanup and logging here: another
+         * thread may hold a stdio lock or be blocked writing to a full pipe.
+         * The OS also releases our private index-worker job on exit. */
+        (void)TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
+static void start_parent_watchdog(parent_watchdog_t *watch) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    PROCESSENTRY32W entry = {.dwSize = sizeof(entry)};
+    DWORD parent_id = 0;
+    DWORD self = GetCurrentProcessId();
+    for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
+        if (entry.th32ProcessID == self) {
+            parent_id = entry.th32ParentProcessID;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    if (!parent_id) {
+        return;
+    }
+
+    /* Check creation times once to reject a PID recycled before OpenProcess.
+     * The held handle then identifies the same parent for the whole session.
+     * If the launcher is inaccessible, ordinary stdin EOF still works. */
+    HANDLE parent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent_id);
+    if (!parent) {
+        return;
+    }
+    FILETIME parent_start, self_start, end, kernel, user;
+    if (!GetProcessTimes(parent, &parent_start, &end, &kernel, &user) ||
+        !GetProcessTimes(GetCurrentProcess(), &self_start, &end, &kernel, &user) ||
+        CompareFileTime(&parent_start, &self_start) > 0 ||
+        !RegisterWaitForSingleObject(&watch->wait, parent, stdio_parent_exited, NULL, INFINITE,
+                                     WT_EXECUTEONLYONCE)) {
+        CloseHandle(parent);
+        return;
+    }
+    watch->process = parent;
+}
+
+static void stop_parent_watchdog(parent_watchdog_t *watch) {
+    if (watch->process) {
+        (void)UnregisterWaitEx(watch->wait, INVALID_HANDLE_VALUE);
+        CloseHandle(watch->process);
+    }
 }
 #endif
 
@@ -195,17 +254,19 @@ static int watcher_index_fn(const char *project_name, const char *root_path, voi
      * Degrade to the in-process pipeline when the supervisor is off (kill switch)
      * or the spawn fails. */
     if (cbm_index_supervisor_should_wrap()) {
-        char *resp = cbm_mcp_index_run_supervised_path(root_path);
+        char *resp = cbm_mcp_index_run_supervised_project(root_path, project_name);
         if (resp) {
+            bool ok = cbm_mcp_index_response_ok(resp);
             free(resp);
             cbm_pipeline_unlock();
-            return 0;
+            return ok ? 0 : CBM_NOT_FOUND;
         }
         /* resp == NULL → spawn-failure degrade → fall through to in-process. */
     }
 
     cbm_pipeline_t *p = cbm_pipeline_new(root_path, NULL, CBM_MODE_FULL);
-    if (!p) {
+    if (!p || !cbm_pipeline_set_project_name(p, project_name)) {
+        cbm_pipeline_free(p);
         cbm_pipeline_unlock();
         return CBM_NOT_FOUND;
     }
@@ -1182,15 +1243,12 @@ int main(int argc, char **argv) {
     }
     bool restricted_tool_profile = tool_profile != CBM_MCP_TOOL_PROFILE_ALL;
 
-    /* parent-death watchdog — distilled from #407 (fixes #406). Start it early so
-     * an orphaned server exits even if it dies before reaching the MCP loop. A
-     * thread-create failure (or ppid<=1) is non-fatal: the server still runs, it
-     * just won't auto-exit on parent death — same policy as the watcher/HTTP
-     * threads below. We deliberately do NOT exit at startup when ppid<=1 (the PR's
-     * original behaviour): a legitimately-launched server can transiently show
-     * ppid==1 (early reparent races, double-fork/container launchers), and the
-     * watchdog already no-ops safely in that case via its initial_ppid>1 guard. */
-#ifndef _WIN32
+    /* Only the stdio server belongs to a launching client. Desktop console,
+     * HTTP service and one-shot CLI commands have already been dispatched. */
+#ifdef _WIN32
+    parent_watchdog_t parent_watchdog = {0};
+    start_parent_watchdog(&parent_watchdog);
+#else
     /* main() outlives the watchdog (it joins before returning), so a stack
      * local is a valid lifetime for the thread's argument. */
     pid_t initial_ppid = getppid();
@@ -1254,7 +1312,9 @@ int main(int argc, char **argv) {
     if (!g_server) {
         cbm_log_error("server.err", "msg", "failed to create server");
         cbm_config_close(runtime_config);
-#ifndef _WIN32
+#ifdef _WIN32
+        stop_parent_watchdog(&parent_watchdog);
+#else
         if (parent_watchdog_started) {
             atomic_store(&g_shutdown, 1);
             cbm_thread_join(&parent_watchdog_tid);
@@ -1328,16 +1388,21 @@ int main(int argc, char **argv) {
         cbm_watcher_stop(g_watcher);
         cbm_thread_join(&watcher_tid);
     }
+    /* An auto-index thread may still register its project on completion.
+     * Join it while both the watcher and its config are still valid. */
+    cbm_mcp_server_free(g_server);
+    g_server = NULL;
     cbm_watcher_free(g_watcher);
     if (watch_store) {
         cbm_store_close(watch_store);
     }
-    cbm_mcp_server_free(g_server);
     cbm_config_close(runtime_config);
 
     g_watcher = NULL;
-    g_server = NULL;
     cbm_diag_stop();
+#ifdef _WIN32
+    stop_parent_watchdog(&parent_watchdog);
+#endif
 
     return rc;
 }

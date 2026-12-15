@@ -7599,7 +7599,7 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
     char quarantine_path[CBM_SZ_1K];
     supervisor_tmp_path(marker_path, sizeof(marker_path), ".marker");
     supervisor_tmp_path(quarantine_path, sizeof(quarantine_path), ".quarantine");
-    (void)remove(marker_path);
+    (void)cbm_unlink(marker_path);
     /* Start the quarantine list empty (truncate any stale file). */
     FILE *qinit = cbm_fopen(quarantine_path, "wb");
     if (qinit) {
@@ -7643,7 +7643,7 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
             const char *phase = (last_outcome == CBM_PROC_HANG) ? "hang" : "crash";
             int sus_n = 0;
             char **suspects = supervisor_read_suspects(marker_path, &sus_n);
-            (void)remove(marker_path); /* fresh journal for the next re-run */
+            (void)cbm_unlink(marker_path); /* fresh journal for the next re-run */
             if (!suspects || sus_n == 0) {
                 supervisor_free_suspects(suspects, sus_n);
                 cbm_log_warn("index.supervisor.unattributable", "action", "give_up");
@@ -7690,7 +7690,7 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
     }
     supervisor_free_suspects(prev_suspects, prev_n);
 
-    (void)remove(marker_path); /* marker no longer needed */
+    (void)cbm_unlink(marker_path); /* marker no longer needed */
 
     /* Terminal best-effort-partial: the loop exited WITHOUT a clean run (cap
      * exhausted, or an unattributable failure) but at least one file was already
@@ -7714,7 +7714,7 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
         cbm_index_worker_result_free(&wrp);
     }
 
-    (void)remove(quarantine_path);
+    (void)cbm_unlink(quarantine_path);
     supervisor_invalidate_store(srv);
 
     if (resp) {
@@ -7723,11 +7723,9 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
     return build_worker_failure_response(args, last_outcome);
 }
 
-/* Build a minimal {"repo_path": "<root>"} args object (path safely escaped) and
- * run it through index_run_supervised. Shared by the session auto-index (srv
- * present → its cached store is invalidated) and the watcher re-index (srv NULL).
- * Returns the worker's response string (caller frees) or NULL to degrade. */
-static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_path) {
+/* Background threads must not close a foreground session's live SQLite store.
+ * The caller holds the host pipeline lock across the entire worker lifecycle. */
+char *cbm_mcp_index_run_supervised_project(const char *root_path, const char *project_name) {
     if (!root_path || !root_path[0]) {
         return NULL;
     }
@@ -7735,39 +7733,43 @@ static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_p
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_strcpy(doc, root, "repo_path", root_path);
+    if (project_name && project_name[0]) {
+        yyjson_mut_obj_add_strcpy(doc, root, "name", project_name);
+    }
     char *args = yy_doc_to_str(doc);
     yyjson_mut_doc_free(doc);
     if (!args) {
         return NULL;
     }
-    char *resp = index_run_supervised(srv, args);
+    char *resp = index_run_supervised(NULL, args);
     free(args);
     return resp;
 }
 
-/* Public entry (see mcp.h): the watcher re-index in main.c has no MCP server, so
- * it reaches the supervised runner through this srv-less wrapper. */
 char *cbm_mcp_index_run_supervised_path(const char *root_path) {
-    return index_run_supervised_path(NULL, root_path);
+    return cbm_mcp_index_run_supervised_project(root_path, NULL);
 }
 
-static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
+bool cbm_mcp_index_response_ok(const char *response) {
+    yyjson_doc *doc = response ? yyjson_read(response, strlen(response), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = yyjson_is_false(yyjson_obj_get(root, "isError"));
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static char *run_index_repository(cbm_mcp_server_t *srv, const char *args) {
     /* Supervisor gate: run the index in a crash/hang-isolating worker subprocess
      * unless this process IS the worker or the kill switch (CBM_INDEX_SUPERVISOR=0)
      * is set. On spawn failure, fall through to the in-process path (degrade). */
     if (cbm_index_supervisor_should_wrap()) {
+        /* The per-process response file and recovery environment are shared
+         * with watcher and auto-index runs. A lock in the child cannot guard
+         * either resource in the parent. */
+        cbm_pipeline_lock();
         char *supervised = index_run_supervised(srv, args);
+        cbm_pipeline_unlock();
         if (supervised) {
-            if (srv && srv->desktop_auto_watch) {
-                /* The index worker has exited. Open its verified project in the
-                 * parent to register it with the Desktop watcher. */
-                yyjson_doc *doc = yyjson_read(supervised, strlen(supervised), 0);
-                yyjson_val *result = yyjson_obj_get(yyjson_doc_get_root(doc), "structuredContent");
-                if (yyjson_equals_str(yyjson_obj_get(result, "status"), "indexed")) {
-                    resolve_store(srv, yyjson_get_str(yyjson_obj_get(result, "project")));
-                }
-                yyjson_doc_free(doc);
-            }
             return supervised;
         }
     }
@@ -7934,6 +7936,37 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     char *result = cbm_mcp_text_result(json, rc != 0);
     free(json);
     return result;
+}
+
+static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
+    if (!srv || !srv->desktop_auto_watch) {
+        return run_index_repository(srv, args);
+    }
+    /* A dirty tree was already accounted for by an explicit index. Capture
+     * it before dispatch, never after: edits during indexing must be retried.
+     * Keep the same workspace boundary as the worker before running git. */
+    char *path = cbm_mcp_get_string_arg(args, "repo_path");
+    cbm_normalize_path_sep(path);
+    path = canonicalize_repo_path_if_exists(path);
+    cbm_watcher_baseline_t baseline = {0};
+    bool captured =
+        path && cbm_is_dir(path) &&
+        cbm_workspace_root_allowed(path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
+                                   getenv("CBM_ALLOWED_ROOT"), NULL, 0) &&
+        cbm_watcher_capture_baseline(path, &baseline);
+    char *response = run_index_repository(srv, args);
+    yyjson_doc *doc = response ? yyjson_read(response, strlen(response), 0) : NULL;
+    yyjson_val *result = yyjson_obj_get(yyjson_doc_get_root(doc), "structuredContent");
+    const char *project = yyjson_get_str(yyjson_obj_get(result, "project"));
+    if (project && yyjson_equals_str(yyjson_obj_get(result, "status"), "indexed")) {
+        /* resolve_store verifies the worker's database and registers the watch. */
+        if (resolve_store(srv, project) && captured) {
+            cbm_watcher_mark_indexed(srv->watcher, project, path, &baseline);
+        }
+    }
+    yyjson_doc_free(doc);
+    free(path);
+    return response;
 }
 
 /* ── get_code_snippet ─────────────────────────────────────────── */
@@ -11837,9 +11870,16 @@ static void *autoindex_thread(void *arg) {
      * 100% of that memory back to the OS every cycle. Degrade to the in-process
      * pipeline below when the supervisor is off (kill switch) or the spawn fails. */
     if (cbm_index_supervisor_should_wrap()) {
-        char *resp = index_run_supervised_path(srv, srv->session_root);
+        cbm_pipeline_lock();
+        char *resp = cbm_mcp_index_run_supervised_path(srv->session_root);
+        cbm_pipeline_unlock();
         if (resp) {
+            bool ok = cbm_mcp_index_response_ok(resp);
             free(resp);
+            if (!ok) {
+                cbm_log_warn("autoindex.err", "msg", "worker_index_failed");
+                return NULL;
+            }
             cbm_log_info("autoindex.done", "project", srv->session_project, "mode", "supervised");
             /* Register with watcher for ongoing change detection — gated on
              * auto_watch (#849), same as the in-process branch below. A bare

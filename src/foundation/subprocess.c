@@ -5,8 +5,9 @@
  */
 #include "subprocess.h"
 
-#include "compat.h"   /* cbm_nanosleep */
-#include "platform.h" /* cbm_now_ms */
+#include "compat.h"    /* cbm_nanosleep */
+#include "compat_fs.h" /* cbm_fopen, cbm_unlink */
+#include "platform.h"  /* cbm_now_ms */
 
 #include <stdio.h>
 #include <string.h>
@@ -96,7 +97,7 @@ static bool cbm_tail_log(const char *log_file, long *tail_pos, cbm_proc_log_cb c
     if (!log_file) {
         return false;
     }
-    FILE *lf = fopen(log_file, "r");
+    FILE *lf = cbm_fopen(log_file, "r");
     if (!lf) {
         return false;
     }
@@ -227,6 +228,77 @@ bool cbm_build_win_cmdline(char *buf, size_t cap, const char *const *argv) {
 
 #ifdef _WIN32
 
+/* Each supervised run owns a private job. The supervisor holds its only
+ * handle, so even an abrupt exit releases the worker and its descendants.
+ * Only NUL and the log may be inherited, never an MCP session's pipes. */
+static bool cbm_spawn_win(wchar_t *command, const char *log_file, HANDLE job,
+                          PROCESS_INFORMATION *child) {
+    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .bInheritHandle = TRUE};
+    HANDLE input =
+        CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    &security, OPEN_EXISTING, 0, NULL);
+    if (input == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    HANDLE output = input;
+    if (log_file) {
+        wchar_t *path = cbm_utf8_to_wide(log_file);
+        output = path ? CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                      : INVALID_HANDLE_VALUE;
+        free(path);
+        if (output == INVALID_HANDLE_VALUE) {
+            CloseHandle(input);
+            return false;
+        }
+    }
+
+    HANDLE inherit[] = {input, output};
+    SIZE_T bytes = 0;
+    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &bytes);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = malloc(bytes);
+    bool initialized = attrs && InitializeProcThreadAttributeList(attrs, 2, 0, &bytes);
+    bool ready = initialized &&
+                 UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                           log_file ? sizeof(inherit) : sizeof(input), NULL, NULL);
+    /* Windows 10+ can attach the job atomically at process creation. With
+     * older SDKs, assign a suspended child before it can run any code. */
+    bool assigned = false;
+#ifdef PROC_THREAD_ATTRIBUTE_JOB_LIST
+    assigned = ready && UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job,
+                                                  sizeof(job), NULL, NULL);
+#endif
+    STARTUPINFOEXW si = {0};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = input;
+    si.StartupInfo.hStdOutput = output;
+    si.StartupInfo.hStdError = output;
+    si.lpAttributeList = attrs;
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (assigned ? 0 : CREATE_SUSPENDED);
+    bool created = ready && CreateProcessW(NULL, command, NULL, NULL, TRUE,
+                                           cbm_win_background_creation_flags(flags), NULL, NULL,
+                                           &si.StartupInfo, child);
+    if (initialized) {
+        DeleteProcThreadAttributeList(attrs);
+    }
+    free(attrs);
+    if (output != input) {
+        CloseHandle(output);
+    }
+    CloseHandle(input);
+    if (created && !assigned &&
+        (!AssignProcessToJobObject(job, child->hProcess) ||
+         ResumeThread(child->hThread) == (DWORD)-1)) {
+        (void)TerminateProcess(child->hProcess, 1);
+        (void)WaitForSingleObject(child->hProcess, 5000);
+        CloseHandle(child->hThread);
+        CloseHandle(child->hProcess);
+        return false;
+    }
+    return created;
+}
+
 static int cbm_run_win(const cbm_proc_opts_t *opts, cbm_proc_result_t *out) {
     const char *bin = opts->bin;
     const char *const default_argv[] = {bin, NULL};
@@ -251,35 +323,22 @@ static int cbm_run_win(const cbm_proc_opts_t *opts, cbm_proc_result_t *out) {
         return -1;
     }
 
-    HANDLE hlog = INVALID_HANDLE_VALUE;
-    STARTUPINFOW si = {.cb = sizeof(si)};
-    if (opts->log_file) {
-        wchar_t *wlog = cbm_utf8_to_wide(opts->log_file);
-        if (wlog) {
-            hlog = CreateFileW(wlog, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, NULL);
-            free(wlog);
-        }
-        if (hlog != INVALID_HANDLE_VALUE) {
-            si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdError = hlog;
-            si.hStdOutput = hlog;
-        }
-    }
-
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     PROCESS_INFORMATION pi = {0};
-    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, cbm_win_background_creation_flags(0),
-                             NULL, NULL, &si, &pi);
+    bool ok =
+        job &&
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+        cbm_spawn_win(wcmd, opts->log_file, job, &pi);
     free(wcmd);
-    if (hlog != INVALID_HANDLE_VALUE) {
-        CloseHandle(hlog);
-    }
     if (!ok) {
-        out->outcome = CBM_PROC_SPAWN_FAILED;
-        out->exit_code = -1;
-        out->term_signal = 0;
+        if (job) {
+            CloseHandle(job);
+        }
         return -1;
     }
+    CloseHandle(pi.hThread);
     if (opts->child_pid_out) {
         *opts->child_pid_out = (long)pi.dwProcessId;
     }
@@ -298,25 +357,22 @@ static int cbm_run_win(const cbm_proc_opts_t *opts, cbm_proc_result_t *out) {
         if (w == WAIT_OBJECT_0) {
             break;
         }
-        if (opts->quiet_timeout_ms > 0 &&
-            (cbm_now_ms() - last_activity) >= (uint64_t)opts->quiet_timeout_ms) {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            timed_out = true;
+        if (w == WAIT_FAILED ||
+            (opts->quiet_timeout_ms > 0 &&
+             (cbm_now_ms() - last_activity) >= (uint64_t)opts->quiet_timeout_ms)) {
+            (void)TerminateJobObject(job, 1);
+            timed_out = w == WAIT_TIMEOUT;
             break;
         }
     }
 
+    CloseHandle(job);
+    (void)WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
     if (opts->log_file && opts->delete_log_on_exit) {
-        wchar_t *wlog = cbm_utf8_to_wide(opts->log_file);
-        if (wlog) {
-            DeleteFileW(wlog);
-            free(wlog);
-        }
+        (void)cbm_unlink(opts->log_file);
     }
 
     out->exit_code = (int)code;

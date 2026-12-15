@@ -5,6 +5,7 @@
  * poll_once behavior.
  */
 #include "../src/foundation/compat.h"
+#include "../src/foundation/compat_fs.h"
 #include "../src/foundation/platform.h"
 #include "test_framework.h"
 #include "test_helpers.h"
@@ -357,6 +358,31 @@ static void prune_fixture_teardown(prune_fixture_t *f) {
     }
     th_rmtree(f->rootdir);
     th_rmtree(f->cachedir);
+}
+
+TEST(watcher_unicode_root_is_not_pruned_as_missing) {
+    prune_fixture_t f;
+    if (!prune_fixture_setup(&f, "0")) {
+        FAIL("prune fixture setup failed");
+    }
+    char root[512];
+    snprintf(root, sizeof(root), "%s/项目目录", f.rootdir);
+    bool created = cbm_mkdir_p(root, 0755);
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_watch(w, "stale-project", root);
+    for (int i = 0; i < 6; i++) {
+        cbm_watcher_poll_once(w);
+    }
+    bool kept = cbm_watcher_watch_count(w) == 1 && cbm_file_exists(f.db_path) &&
+                cbm_file_exists(f.wal_path) && cbm_file_exists(f.shm_path);
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    (void)cbm_rmdir(root);
+    prune_fixture_teardown(&f);
+    ASSERT_TRUE(created);
+    ASSERT_TRUE(kept);
+    PASS();
 }
 
 TEST(watcher_prunes_sustained_missing_root) {
@@ -741,6 +767,48 @@ TEST(watcher_no_change_no_reindex) {
     ASSERT_EQ(index_call_count, 0);
 
     /* Cleanup */
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    th_rmtree(tmpdir);
+    PASS();
+}
+
+TEST(watcher_explicit_index_baseline_skips_only_covered_edits) {
+    char tmpdir[256] = "/tmp/cbm_watcher_explicit_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    ASSERT_EQ(wt_git(tmpdir, "init -q"), 0);
+    char file[512];
+    wt_path(file, sizeof(file), tmpdir, "tracked.py");
+    th_write_file(file, "a = 1\n");
+    ASSERT_EQ(wt_git(tmpdir, "add tracked.py"), 0);
+    ASSERT_EQ(wt_git(tmpdir, "commit -q -m init"), 0);
+    th_append_file(file, "b = 2\n");
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_baseline_t before = {0};
+    ASSERT_TRUE(cbm_watcher_capture_baseline(tmpdir, &before));
+    cbm_watcher_watch(w, "explicit", tmpdir);
+    cbm_watcher_mark_indexed(w, "explicit", tmpdir, &before);
+    index_call_count = 0;
+    cbm_watcher_poll_once(w);
+    cbm_watcher_touch(w, "explicit");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 0);
+
+    /* Another session opens the same project. A change arriving after the
+     * capture but before the worker's reply must survive both handoffs. */
+    cbm_watcher_watch(w, "explicit", tmpdir);
+    ASSERT_TRUE(cbm_watcher_capture_baseline(tmpdir, &before));
+    th_append_file(file, "c = 3\n");
+    cbm_watcher_mark_indexed(w, "explicit", tmpdir, &before);
+    cbm_watcher_touch(w, "explicit");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 1);
+    cbm_watcher_touch(w, "explicit");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 1);
+
     cbm_watcher_free(w);
     cbm_store_close(store);
     th_rmtree(tmpdir);
@@ -2543,6 +2611,7 @@ SUITE(watcher) {
     /* Polling */
     RUN_TEST(watcher_poll_no_projects);
     RUN_TEST(watcher_poll_nonexistent_path);
+    RUN_TEST(watcher_unicode_root_is_not_pruned_as_missing);
     RUN_TEST(watcher_prunes_sustained_missing_root);
     RUN_TEST(watcher_grace_window_blocks_prune);
     RUN_TEST(watcher_root_missing_errno_classification);
@@ -2555,6 +2624,7 @@ SUITE(watcher) {
     RUN_TEST(watcher_detects_dirty_worktree);
     RUN_TEST(watcher_detects_new_file);
     RUN_TEST(watcher_no_change_no_reindex);
+    RUN_TEST(watcher_explicit_index_baseline_skips_only_covered_edits);
     RUN_TEST(watcher_dirty_state_reindexes_once_issue937);
     RUN_TEST(watcher_failed_reindex_retries_issue937);
     RUN_TEST(watcher_multiple_projects);

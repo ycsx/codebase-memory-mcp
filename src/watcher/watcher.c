@@ -30,6 +30,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/platform.h"
 #include "foundation/str_util.h"
+#include "foundation/win_utf8.h"
 #include "git/remote_repo.h"
 
 #include <errno.h>
@@ -58,9 +59,10 @@ typedef struct {
      * are committed only after a SUCCESSFUL reindex (busy-skips and failed
      * runs retry); check_changes stages its observations in the pending_*
      * fields. 0 = clean tree. */
-    uint64_t last_dirty_sig;      /* committed dirty-state signature */
-    uint64_t pending_dirty_sig;   /* observed at check time */
-    char pending_head[CBM_SZ_64]; /* HEAD observed at check time */
+    uint64_t last_dirty_sig;        /* committed dirty-state signature */
+    uint64_t pending_dirty_sig;     /* observed at check time */
+    char pending_head[CBM_SZ_64];   /* HEAD observed at check time */
+    cbm_watcher_baseline_t indexed; /* explicit index handoff under projects_lock */
     bool remote_managed;
     cbm_remote_repo_config_t remote_config;
     int64_t next_remote_poll_ns;
@@ -178,7 +180,11 @@ static bool is_git_repo(const char *root_path) {
 
 static int git_head(const char *root_path, char *out, size_t out_size) {
     char cmd[CBM_SZ_1K];
-    snprintf(cmd, sizeof(cmd), "git -C \"%s\" rev-parse HEAD 2>%s", root_path, WATCHER_NULDEV);
+    int written = snprintf(cmd, sizeof(cmd), "git -C \"%s\" rev-parse --verify HEAD 2>%s",
+                           root_path, WATCHER_NULDEV);
+    if (written < 0 || (size_t)written >= sizeof(cmd)) {
+        return CBM_NOT_FOUND;
+    }
     FILE *fp = cbm_popen(cmd, "r");
     if (!fp) {
         return CBM_NOT_FOUND;
@@ -189,8 +195,11 @@ static int git_head(const char *root_path, char *out, size_t out_size) {
         while (len > 0 && (out[len - SKIP_ONE] == '\n' || out[len - SKIP_ONE] == '\r')) {
             out[--len] = '\0';
         }
-        cbm_pclose(fp);
-        return 0;
+        if (cbm_pclose(fp) == 0 && len > 0) {
+            return 0;
+        }
+        out[0] = '\0';
+        return CBM_NOT_FOUND;
     }
     cbm_pclose(fp);
     return CBM_NOT_FOUND;
@@ -210,49 +219,40 @@ static uint64_t sig_fold(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
-/* Platform-portable mtime_ns (mirrors pipeline_incremental.c). */
-static int64_t sig_stat_mtime_ns(const struct stat *st) {
-#ifdef __APPLE__
-    return ((int64_t)st->st_mtimespec.tv_sec * NS_PER_SEC) + (int64_t)st->st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    return (int64_t)st->st_mtime * NS_PER_SEC;
-#else
-    return ((int64_t)st->st_mtim.tv_sec * NS_PER_SEC) + (int64_t)st->st_mtim.tv_nsec;
-#endif
-}
-
 /* Fold a listed path's (size, mtime) into the signature so an in-place edit
  * of an already-dirty file still produces a new signature. A failed stat
  * (deleted file, quoting artifact) degrades to the entry text alone — the
  * deletion itself is represented by the porcelain status. */
 static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char *rel) {
     char abs[CBM_SZ_4K];
-    snprintf(abs, sizeof(abs), "%s/%s", root_path, rel);
-    struct stat st;
-    if (stat(abs, &st) == 0) {
-        int64_t mt = sig_stat_mtime_ns(&st);
-        int64_t sz = (int64_t)st.st_size;
-        h = sig_fold(h, &mt, sizeof(mt));
-        h = sig_fold(h, &sz, sizeof(sz));
+    int written = snprintf(abs, sizeof(abs), "%s/%s", root_path, rel);
+    cbm_file_stat_t st;
+    if (written > 0 && (size_t)written < sizeof(abs) && cbm_stat_utf8(abs, &st) == 0) {
+        h = sig_fold(h, &st.mtime_ns, sizeof(st.mtime_ns));
+        h = sig_fold(h, &st.size, sizeof(st.size));
     }
     return h;
 }
 
 /* Signature of the current dirty state: FNV-1a over the entries of
  * `git status --porcelain -uall -z` plus each listed path's (size, mtime).
- * Returns 0 for a clean tree. Two polls over an untouched dirty tree yield
+ * Writes 0 for a clean tree. Two polls over an untouched dirty tree yield
  * the same value; editing a dirty file, adding/removing one, or reverting
  * the tree to clean each yield a new one. -uall lists files inside
  * untracked directories individually (a nested addition under `?? dir/`
  * would otherwise be invisible); -z gives unquoted NUL-separated paths that
  * hash identically across polls and stat cleanly. */
-static uint64_t git_dirty_signature(const char *root_path) {
+static bool git_dirty_signature(const char *root_path, uint64_t *signature) {
     char cmd[CBM_SZ_1K];
-    snprintf(cmd, sizeof(cmd), "git --no-optional-locks -C \"%s\" status --porcelain -uall -z 2>%s",
-             root_path, WATCHER_NULDEV);
+    int written = snprintf(cmd, sizeof(cmd),
+                           "git --no-optional-locks -C \"%s\" status --porcelain -uall -z 2>%s",
+                           root_path, WATCHER_NULDEV);
+    if (written < 0 || (size_t)written >= sizeof(cmd)) {
+        return false;
+    }
     FILE *fp = cbm_popen(cmd, "r");
     if (!fp) {
-        return 0;
+        return false;
     }
 
     uint64_t h = SIG_FNV_OFFSET;
@@ -296,7 +296,10 @@ static uint64_t git_dirty_signature(const char *root_path) {
             break;
         }
     }
-    cbm_pclose(fp);
+    bool read_ok = !ferror(fp);
+    if (cbm_pclose(fp) != 0 || !read_ok) {
+        return false;
+    }
 
 #if !defined(_WIN32)
     /* Submodules (POSIX-only, mirroring git_is_dirty): fold each submodule's
@@ -330,10 +333,8 @@ static uint64_t git_dirty_signature(const char *root_path) {
     }
 #endif
 
-    if (!any) {
-        return 0;
-    }
-    return h ? h : 1; /* reserve 0 for "clean" */
+    *signature = any ? (h ? h : 1) : 0; /* reserve 0 for "clean" */
+    return true;
 }
 
 /* Count tracked files via git ls-files */
@@ -429,13 +430,30 @@ static root_status_t root_status(const char *root_path, int *out_errno) {
     if (!root_path) {
         return ROOT_UNCERTAIN;
     }
+#ifdef _WIN32
+    /* An ANSI stat of a UTF-8 root can report ENOENT for a live directory.
+     * Only an actual not-found result may advance the destructive prune timer. */
+    wchar_t *wide = cbm_utf8_to_wide(root_path);
+    if (!wide) {
+        *out_errno = EINVAL;
+        return ROOT_UNCERTAIN;
+    }
+    DWORD attributes = GetFileAttributesW(wide);
+    DWORD error = GetLastError();
+    free(wide);
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        return (attributes & FILE_ATTRIBUTE_DIRECTORY) ? ROOT_PRESENT : ROOT_MISSING;
+    }
+    *out_errno = (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) ? ENOENT : EIO;
+#else
     struct stat st;
     if (stat(root_path, &st) == 0) {
         /* Exists but is no longer a directory → the root directory is gone. */
         return S_ISDIR(st.st_mode) ? ROOT_PRESENT : ROOT_MISSING;
     }
     *out_errno = errno;
-    return cbm_watcher_root_missing_errno(errno) ? ROOT_MISSING : ROOT_UNCERTAIN;
+#endif
+    return cbm_watcher_root_missing_errno(*out_errno) ? ROOT_MISSING : ROOT_UNCERTAIN;
 }
 
 /* Sustained-absence window (seconds) before a missing root may be pruned.
@@ -533,6 +551,27 @@ void cbm_watcher_free(cbm_watcher_t *w) {
 
 /* ── Watch list management ──────────────────────────────────────── */
 
+bool cbm_watcher_capture_baseline(const char *root_path, cbm_watcher_baseline_t *baseline) {
+    if (!root_path || !baseline || !cbm_validate_shell_arg(root_path)) {
+        return false;
+    }
+    return git_head(root_path, baseline->head, sizeof(baseline->head)) == 0 &&
+           git_dirty_signature(root_path, &baseline->dirty_sig);
+}
+
+void cbm_watcher_mark_indexed(cbm_watcher_t *w, const char *project_name, const char *root_path,
+                              const cbm_watcher_baseline_t *baseline) {
+    if (!w || !project_name || !root_path || !baseline || !baseline->head[0]) {
+        return;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *s = cbm_ht_get(w->projects, project_name);
+    if (s && strcmp(s->root_path, root_path) == 0) {
+        s->indexed = *baseline;
+    }
+    cbm_mutex_unlock(&w->projects_lock);
+}
+
 void cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *root_path) {
     if (!w || !project_name || !root_path) {
         return;
@@ -627,14 +666,7 @@ int cbm_watcher_watch_count(cbm_watcher_t *w) {
 
 /* Init baseline for a project: check if git, get HEAD, count files */
 static void init_baseline(project_state_t *s) {
-    struct stat st;
-    if (stat(s->root_path, &st) != 0) {
-        cbm_log_warn("watcher.root_gone", "project", s->project_name, "path", s->root_path);
-        s->baseline_done = true;
-        s->is_git = false;
-        return;
-    }
-
+    /* poll_project has already established ROOT_PRESENT for this poll. */
     s->is_git = is_git_repo(s->root_path);
     s->baseline_done = true;
 
@@ -690,7 +722,10 @@ static bool check_changes(project_state_t *s) {
     /* Working tree: reindex only when the DIRTY STATE ITSELF changed —
      * a persistently dirty tree polled while idle must not re-trigger
      * full reindex/write cycles (#937 write amplification). */
-    uint64_t sig = git_dirty_signature(s->root_path);
+    uint64_t sig = 0;
+    if (!git_dirty_signature(s->root_path, &sig)) {
+        return false; /* An unavailable status is not evidence of a clean tree. */
+    }
     if (sig != s->last_dirty_sig) {
         changed = true;
     }
@@ -808,6 +843,16 @@ static void poll_project(const char *key, void *val, void *ud) {
                          remote_error[0] ? remote_error : "sync failed");
         }
     }
+
+    /* Only the poll thread writes the committed baselines. Consume any
+     * successful explicit index here instead of racing a poll from MCP. */
+    cbm_mutex_lock(&ctx->w->projects_lock);
+    if (s->indexed.head[0]) {
+        memcpy(s->last_head, s->indexed.head, sizeof(s->last_head));
+        s->last_dirty_sig = s->indexed.dirty_sig;
+        s->indexed.head[0] = '\0';
+    }
+    cbm_mutex_unlock(&ctx->w->projects_lock);
 
     /* Check for changes */
     bool changed = check_changes(s);

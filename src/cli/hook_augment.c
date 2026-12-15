@@ -25,6 +25,7 @@
 #include "yyjson/yyjson.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,9 +46,7 @@
 #define HA_MAX_TOKEN 96
 #define HA_RESULT_LIMIT 5
 #define HA_METADATA_CAP 192
-#define HA_MAX_WALKUP 8    /* cwd may be a subdir of the indexed root  */
-#define HA_DEADLINE_MS 300 /* hard in-process budget (see also: the    */
-                           /* settings.json "timeout" backstop)        */
+#define HA_MAX_WALKUP 8 /* cwd may be a subdir of the indexed root  */
 
 /* ── Hard deadline ────────────────────────────────────────────────
  * A slow SQLite open or query must never stall the agent. When the timer
@@ -58,7 +57,6 @@
  * "no matches", so the handler first write()s a pre-formatted breadcrumb to
  * ~/.cache/codebase-memory-mcp/logs/hook-augment-timeouts.log (fd and message
  * prepared at arm time — only async-signal-safe write/_exit in the handler). */
-#ifndef _WIN32
 #define HA_DEADLINE_DEFAULT_MS 2000 /* in-process budget; see ha_deadline_ms()  */
 #define HA_DEADLINE_MIN_MS 50
 #define HA_DEADLINE_MAX_MS 10000
@@ -67,23 +65,28 @@
  * starts (SQLite/mmap open under load), so augmentation never appeared in
  * real sessions (0/24 observed) while manual warm invocations worked. The
  * budget is now generous by default and env-configurable; the settings.json
- * hook "timeout" remains the outer backstop (and alone governs Windows,
- * where this whole in-process deadline block is compiled out). */
+ * hook "timeout" remains the outer backstop on both platforms. */
 static int ha_deadline_ms(void) {
     const char *env = getenv("CBM_HOOK_DEADLINE_MS");
     if (!env || !env[0]) {
         return HA_DEADLINE_DEFAULT_MS;
     }
-    int v = atoi(env);
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(env, &end, 10);
+    if (errno || end == env || *end != '\0') {
+        return HA_DEADLINE_DEFAULT_MS;
+    }
     if (v < HA_DEADLINE_MIN_MS) {
         return HA_DEADLINE_MIN_MS;
     }
     if (v > HA_DEADLINE_MAX_MS) {
         return HA_DEADLINE_MAX_MS;
     }
-    return v;
+    return (int)v;
 }
 
+#ifndef _WIN32
 static int g_ha_crumb_fd = -1;
 static char g_ha_crumb_msg[160];
 static size_t g_ha_crumb_len = 0;
@@ -147,8 +150,8 @@ static VOID CALLBACK ha_deadline_exit_windows(PVOID context, BOOLEAN fired) {
 
 static void ha_arm_deadline(void) {
     HANDLE timer = NULL;
-    (void)CreateTimerQueueTimer(&timer, NULL, ha_deadline_exit_windows, NULL, HA_DEADLINE_MS, 0U,
-                                WT_EXECUTEONLYONCE);
+    (void)CreateTimerQueueTimer(&timer, NULL, ha_deadline_exit_windows, NULL,
+                                (DWORD)ha_deadline_ms(), 0U, WT_EXECUTEONLYONCE);
 }
 #endif
 

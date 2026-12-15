@@ -144,6 +144,13 @@ static void worker_tmp_path(char *out, size_t out_sz, int pid, const char *suffi
     }
 }
 
+static void log_worker_pid(long pid, void *user_data) {
+    (void)user_data;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%ld", pid);
+    cbm_log_info("index.supervisor.spawn", "worker_pid", buf);
+}
+
 int cbm_index_spawn_worker(const char *args_json, bool single_thread, const char *marker_file,
                            const char *quarantine_file, cbm_index_worker_result_t *result) {
     g_spawn_count++; /* test hook (#845) — see cbm_index_supervisor_spawn_count */
@@ -166,7 +173,7 @@ int cbm_index_spawn_worker(const char *args_json, bool single_thread, const char
     char log_path[1024];
     worker_tmp_path(resp_path, sizeof(resp_path), pid, ".response");
     worker_tmp_path(log_path, sizeof(log_path), pid, ".log");
-    (void)remove(resp_path); /* clear any stale file */
+    (void)cbm_unlink(resp_path); /* clear any stale file */
 
     /* No --progress: the worker's DEFAULT structured logging already provides the
      * no-progress heartbeat (INFO parallel.extract.progress every 10 files + each
@@ -205,6 +212,7 @@ int cbm_index_spawn_worker(const char *args_json, bool single_thread, const char
     opts.bin = self;
     opts.argv = argv;
     opts.log_file = log_path;
+    opts.on_child_pid = log_worker_pid;
     opts.quiet_timeout_ms = worker_quiet_timeout_ms();
     /* We manage log deletion ourselves after reaping (below): keep it on failure
      * for post-mortem, delete it only on a clean run. See the observability
@@ -225,8 +233,8 @@ int cbm_index_spawn_worker(const char *args_json, bool single_thread, const char
     }
 
     if (run_rc != 0) {
-        (void)remove(resp_path);
-        (void)remove(log_path); /* empty/partial log from a failed spawn — nothing to keep */
+        (void)cbm_unlink(resp_path);
+        (void)cbm_unlink(log_path); /* empty/partial log from a failed spawn — nothing to keep */
         cbm_log_warn("index.supervisor.spawn_failed", "action", "degrade_in_process");
         return -1;
     }
@@ -237,7 +245,7 @@ int cbm_index_spawn_worker(const char *args_json, bool single_thread, const char
     if (r.outcome == CBM_PROC_CLEAN) {
         result->response = slurp_file(resp_path);
     }
-    (void)remove(resp_path);
+    (void)cbm_unlink(resp_path);
 
     char sig[16];
     char exit_buf[16];
@@ -258,7 +266,7 @@ int cbm_index_spawn_worker(const char *args_json, bool single_thread, const char
      * msg=prof pass/sub-phase report is only written there, and deleting it on
      * success made profiling clean runs impossible. Keep it and say where it is. */
     if (r.outcome == CBM_PROC_CLEAN && !cbm_profile_active) {
-        (void)remove(log_path);
+        (void)cbm_unlink(log_path);
     } else if (r.outcome == CBM_PROC_CLEAN) {
         cbm_log_info("index.supervisor.profile_log", "log", log_path);
     } else {

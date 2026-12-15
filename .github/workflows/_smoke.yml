@@ -250,6 +250,10 @@ jobs:
         shell: msys2 {0}
         run: python3 tests/windows/test_console_command.py ./codebase-memory-mcp.exe ${{ matrix.variant }}
 
+      - name: Windows stdio and index-worker lifetime
+        shell: msys2 {0}
+        run: python3 tests/windows/test_process_lifetime.py ./codebase-memory-mcp.exe
+
       - name: Start artifact server
         shell: msys2 {0}
         run: |

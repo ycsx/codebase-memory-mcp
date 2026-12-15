@@ -18,6 +18,7 @@
                       * test_hook_augment.py      guards #618      (fixed by #619)
                       * test_ui_drive_listing.py  guards #548      (roots field)
                       * test_cli_non_ascii_arg.py guards #423/#20  (wide-argv main())
+                      * test_process_lifetime.py guards stdio and worker cleanup
 
       KNOWN REDS  - genuine, still-open Windows bugs reproduced at the product
                     surface. They are EXPECTED to be RED (exit 1) and are opt-in
@@ -28,9 +29,8 @@
 
     Determinism: the runner sets CBM_INDEX_SUPERVISOR=0 so the path / hook / drive
     guards index in-process (the pass-level readers under test, e.g. #700's cbm_fopen
-    routing, run in-process either way). The non-ASCII CLI guard is the exception - it
-    drops that override to cross the real supervisor -> worker spawn, where the second
-    half of #423/#20 lives (CreateProcessW delivering the wide command line).
+    routing, run in-process either way). The non-ASCII CLI and process lifetime
+    guards override this to exercise the real supervisor and worker.
 
     On native Windows the MinGW/LLVM toolchain ships no libasan/libubsan, so the
     build disables sanitizers (SANITIZE=). Where the toolchain provides
@@ -109,7 +109,8 @@ $guards = @(
     "tests\windows\test_hook_augment.py",
     "tests\windows\test_ui_drive_listing.py",
     "tests\windows\test_console_command.py",
-    "tests\windows\test_cli_non_ascii_arg.py"
+    "tests\windows\test_cli_non_ascii_arg.py",
+    "tests\windows\test_process_lifetime.py"
 )
 
 # Opt-in known-red repros - EXPECTED red (exit 1); never gate CI. Currently empty:

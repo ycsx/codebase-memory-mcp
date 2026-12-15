@@ -1175,11 +1175,12 @@ TEST(server_handle_analysis_profile_filters_and_rejects_mutators) {
     resp = cbm_mcp_server_handle(srv, "{\"jsonrpc\":\"2.0\",\"id\":220,\"method\":\"tools/list\"}");
     ASSERT_NOT_NULL(resp);
     static const char *const analysis_tools[] = {
-        "search_graph",     "query_graph",          "trace_path",       "explain_impact",
-        "build_context",    "review_change",        "get_code_snippet", "get_graph_schema",
-        "get_architecture", "search_code",          "get_document",     "list_projects",
-        "index_status",     "check_index_coverage", "detect_changes",   "get_related_documents",
-        "get_document_coverage",
+        "search_graph",          "query_graph",           "trace_path",
+        "explain_impact",        "build_context",         "review_change",
+        "get_code_snippet",      "get_graph_schema",      "get_architecture",
+        "search_code",           "get_document",          "list_projects",
+        "index_status",          "check_index_coverage",  "detect_changes",
+        "get_related_documents", "get_document_coverage",
     };
     ASSERT_EQ(mcp_response_tool_count(resp), sizeof(analysis_tools) / sizeof(analysis_tools[0]));
     for (size_t i = 0U; i < sizeof(analysis_tools) / sizeof(analysis_tools[0]); i++) {
@@ -2128,11 +2129,11 @@ TEST(tool_document_review_content_bound_lifecycle) {
         ASSERT_NOT_NULL(text);
         yyjson_doc *doc = yyjson_read(text, strlen(text), 0);
         ASSERT_NOT_NULL(doc);
-        yyjson_val *ref = yyjson_arr_get(
-            yyjson_obj_get(yyjson_doc_get_root(doc), "references"), 0);
+        yyjson_val *ref = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "references"), 0);
         yyjson_val *review = yyjson_obj_get(ref, "review");
-        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(review, "state")),
-                      step == 1 ? "confirmed" : step == 4 ? "unavailable" : "pending");
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(review, "state")), step == 1   ? "confirmed"
+                                                                       : step == 4 ? "unavailable"
+                                                                                   : "pending");
         const char *fresh = yyjson_get_str(yyjson_obj_get(review, "token"));
         if (step < 4) {
             ASSERT_NOT_NULL(fresh);
@@ -2151,8 +2152,8 @@ TEST(tool_document_review_content_bound_lifecycle) {
                  "{\"project\":\"related-documents\","
                  "\"source_qualified_name\":\"related-documents.guide.md.Usage\","
                  "\"target_qualified_name\":\"related-documents.mod.compute\","
-                 "\"token\":\"%s\",\"action\":\"%s\"}", token,
-                 step == 1 ? "reopen" : "confirm");
+                 "\"token\":\"%s\",\"action\":\"%s\"}",
+                 token, step == 1 ? "reopen" : "confirm");
         if (step < 3) {
             response = cbm_mcp_handle_tool(srv, "update_document_review", args);
             ASSERT_NOT_NULL(response);
@@ -2184,8 +2185,7 @@ TEST(tool_document_review_content_bound_lifecycle) {
     free(response);
     snprintf(path, sizeof(path), "%s/related-documents.db.reviews.sqlite", repo);
     ASSERT_TRUE(cbm_file_exists(path));
-    response = cbm_mcp_handle_tool(srv, "delete_project",
-                                   "{\"project\":\"related-documents\"}");
+    response = cbm_mcp_handle_tool(srv, "delete_project", "{\"project\":\"related-documents\"}");
     ASSERT_NOT_NULL(response);
     ASSERT_NULL(strstr(response, "\"isError\":true"));
     free(response);
@@ -7801,6 +7801,16 @@ static int idx832_supervised_route_check(const char *repo_dir) {
 }
 #endif /* !_WIN32 */
 
+TEST(index_background_requires_successful_tool_response) {
+    ASSERT_FALSE(cbm_mcp_index_response_ok(NULL));
+    ASSERT_FALSE(cbm_mcp_index_response_ok("invalid json"));
+    ASSERT_FALSE(cbm_mcp_index_response_ok("{}"));
+    ASSERT_FALSE(cbm_mcp_index_response_ok("{\"isError\":true}"));
+    ASSERT_FALSE(cbm_mcp_index_response_ok("{\"isError\":\"false\"}"));
+    ASSERT_TRUE(cbm_mcp_index_response_ok("{\"isError\":false}"));
+    PASS();
+}
+
 TEST(index_bg_paths_route_through_supervisor_issue832) {
 #ifdef _WIN32
     /* The guard marks the process as a supervisor host, which cannot be undone.
@@ -8937,6 +8947,7 @@ SUITE(mcp) {
     RUN_TEST(index_repository_cli_name_override_issue823);
     RUN_TEST(index_supervisor_gate_requires_marked_host_issue845);
     RUN_TEST(index_bg_paths_route_through_supervisor_issue832);
+    RUN_TEST(index_background_requires_successful_tool_response);
     RUN_TEST(sequential_service_edge_props_are_valid_json_issue898);
     RUN_TEST(index_second_inprocess_run_survives_issue773);
     RUN_TEST(index_recovery_parallel_quarantines_crasher);

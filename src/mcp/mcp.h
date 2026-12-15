@@ -161,12 +161,13 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
 /* Run a full index of root_path in a supervised worker SUBPROCESS (the same
  * crash/hang-isolating runner used by handle_index_repository), so the child
  * returns 100% of its RSS to the OS on exit instead of ratcheting the long-lived
- * parent. Builds {"repo_path": root_path} internally. Returns the worker's
- * response string (caller frees) on success, or NULL to signal the caller must
- * degrade to the in-process path (kill switch set, spawn failure, or the process
- * is not a supervisor host). This is the shared entry the watcher re-index
- * (main.c) and the session auto-index (mcp.c) route through. */
+ * parent. The caller checks cbm_index_supervisor_should_wrap() and holds the
+ * pipeline lock. A NULL result signals spawn failure (fall back in-process).
+ * Otherwise check the tool response before committing a watcher baseline
+ * and free it. Preserve the registered project name on watcher refreshes. */
 char *cbm_mcp_index_run_supervised_path(const char *root_path);
+char *cbm_mcp_index_run_supervised_project(const char *root_path, const char *project_name);
+bool cbm_mcp_index_response_ok(const char *response);
 
 /* ── Idle store eviction ──────────────────────────────────────── */
 

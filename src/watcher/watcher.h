@@ -47,6 +47,17 @@ void cbm_watcher_free(cbm_watcher_t *w);
 /* Add a project to the watch list. root_path is copied. */
 void cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *root_path);
 
+/* Capture before an explicit index, publish only after success. An edit made
+ * during the build must remain visible on the watcher's next poll. */
+typedef struct {
+    char head[64];
+    uint64_t dirty_sig;
+} cbm_watcher_baseline_t;
+
+bool cbm_watcher_capture_baseline(const char *root_path, cbm_watcher_baseline_t *baseline);
+void cbm_watcher_mark_indexed(cbm_watcher_t *w, const char *project_name, const char *root_path,
+                              const cbm_watcher_baseline_t *baseline);
+
 /* Remove a project from the watch list. */
 void cbm_watcher_unwatch(cbm_watcher_t *w, const char *project_name);
 
