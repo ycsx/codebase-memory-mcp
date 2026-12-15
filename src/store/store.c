@@ -12,6 +12,7 @@
 #include "foundation/constants.h"
 
 #include <math.h>
+#include <limits.h>
 
 enum {
     ST_COL_1 = 1,
@@ -127,6 +128,7 @@ struct cbm_store {
     sqlite3_stmt *stmt_find_edges_by_source;
     sqlite3_stmt *stmt_find_edges_by_target;
     sqlite3_stmt *stmt_find_edges_by_source_type;
+    sqlite3_stmt *stmt_find_edges_by_source_file_type;
     sqlite3_stmt *stmt_find_edges_by_target_type;
     sqlite3_stmt *stmt_find_edges_by_type;
     sqlite3_stmt *stmt_count_edges;
@@ -1089,6 +1091,7 @@ void cbm_store_close(cbm_store_t *s) {
     finalize_stmt(&s->stmt_find_edges_by_source);
     finalize_stmt(&s->stmt_find_edges_by_target);
     finalize_stmt(&s->stmt_find_edges_by_source_type);
+    finalize_stmt(&s->stmt_find_edges_by_source_file_type);
     finalize_stmt(&s->stmt_find_edges_by_target_type);
     finalize_stmt(&s->stmt_find_edges_by_type);
     finalize_stmt(&s->stmt_count_edges);
@@ -1454,9 +1457,13 @@ int cbm_store_get_project(cbm_store_t *s, const char *name, cbm_project_t *out) 
         out->name = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
         out->indexed_at = heap_strdup((const char *)sqlite3_column_text(stmt, SKIP_ONE));
         out->root_path = heap_strdup((const char *)sqlite3_column_text(stmt, CBM_SZ_2));
+        /* All output fields are owned. Release the read transaction now so
+         * this connection can accept a subsequent backup or checkpoint. */
+        sqlite3_reset(stmt);
         return CBM_STORE_OK;
     }
-    return CBM_STORE_NOT_FOUND;
+    sqlite3_reset(stmt);
+    return rc == SQLITE_DONE ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
 }
 
 int cbm_store_list_projects(cbm_store_t *s, cbm_project_t **out, int *count) {
@@ -1847,6 +1854,9 @@ static void scan_node(sqlite3_stmt *stmt, cbm_node_t *n) {
 }
 
 int cbm_store_find_node_by_id(cbm_store_t *s, int64_t id, cbm_node_t *out) {
+    if (!s || !out) {
+        return CBM_STORE_ERR;
+    }
     sqlite3_stmt *stmt =
         prepare_cached(s, &s->stmt_find_node_by_id,
                        "SELECT id, project, label, name, qualified_name, file_path, "
@@ -1855,11 +1865,27 @@ int cbm_store_find_node_by_id(cbm_store_t *s, int64_t id, cbm_node_t *out) {
         return CBM_STORE_ERR;
     }
 
-    sqlite3_bind_int64(stmt, SKIP_ONE, id);
-    int rc = sqlite3_step(stmt);
+    int rc = sqlite3_bind_int64(stmt, SKIP_ONE, id);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(stmt);
+    }
     if (rc == SQLITE_ROW) {
         scan_node(stmt, out);
+        if (!out->project || !out->label || !out->name || !out->qualified_name ||
+            (!out->file_path && sqlite3_column_type(stmt, ST_COL_5) != SQLITE_NULL) ||
+            (!out->properties_json && sqlite3_column_type(stmt, ST_COL_8) != SQLITE_NULL)) {
+            cbm_node_free_fields(out);
+            store_set_error(s, "find node by id: out of memory");
+            sqlite3_reset(stmt);
+            return CBM_STORE_ERR;
+        }
+        sqlite3_reset(stmt);
         return CBM_STORE_OK;
+    }
+    if (rc != SQLITE_DONE) {
+        store_set_error_sqlite(s, "find node by id");
+        sqlite3_reset(stmt);
+        return CBM_STORE_ERR;
     }
     return CBM_STORE_NOT_FOUND;
 }
@@ -2292,6 +2318,23 @@ int cbm_store_find_edges_by_source_type(cbm_store_t *s, int64_t source_id, const
                               "SELECT id, project, source_id, target_id, type, properties "
                               "FROM edges WHERE source_id = ?1 AND type = ?2;",
                               bind_id_and_type, &b, out, count);
+}
+
+int cbm_store_find_edges_by_source_file_type(cbm_store_t *s, int64_t source_id, const char *type,
+                                             cbm_edge_t **out, int *count) {
+    bind_id_type_t b = {source_id, type};
+    /* Package links may be on the File node or on one of its symbols. Use
+     * idx_nodes_file and idx_edges_source without loading sibling nodes or
+     * local relationships. A pathless source has no implicit siblings. */
+    return find_edges_generic(
+        s, &s->stmt_find_edges_by_source_file_type,
+        "SELECT id, project, source_id, target_id, type, properties FROM edges "
+        "WHERE source_id IN (SELECT ?1 UNION ALL "
+        "SELECT sibling.id FROM nodes AS root JOIN nodes AS sibling "
+        "ON sibling.project=root.project AND sibling.file_path=root.file_path "
+        "WHERE root.id=?1 AND root.file_path<>'') AND type=?2 "
+        "ORDER BY source_id<>?1, source_id, id;",
+        bind_id_and_type, &b, out, count);
 }
 
 int cbm_store_find_edges_by_target_type(cbm_store_t *s, int64_t target_id, const char *type,
@@ -3193,20 +3236,22 @@ int cbm_store_find_nodes_by_qn_suffix(cbm_store_t *s, const char *project, const
                                       cbm_node_t **out, int *count) {
     *out = NULL;
     *count = 0;
-    if (!s || !s->db) {
+    if (!s || !s->db || !suffix || !suffix[0]) {
         return CBM_STORE_ERR;
     }
-    /* Match QNs ending with ".suffix" or exactly equal to suffix */
-    char like_pattern[CBM_SZ_512];
-    snprintf(like_pattern, sizeof(like_pattern), "%%.%s", suffix);
-
+    /* Match a whole suffix, treating C++ scope separators like dots. The
+     * suffix is literal, including '_', '%' and backslashes. Comparing a
+     * trailing substring avoids LIKE metacharacters and pattern size limits.
+     * Normalize the query term once, outside the node scan. */
     const char *sql_with_project =
         "SELECT id, project, label, name, qualified_name, file_path, "
         "start_line, end_line, properties FROM nodes "
-        "WHERE project = ?1 AND (qualified_name LIKE ?2 OR qualified_name = ?3)";
+        "WHERE project = ?1 AND substr('.' || replace(qualified_name,'::','.'), "
+        "-length(?2)) = ?2 COLLATE NOCASE";
     const char *sql_any = "SELECT id, project, label, name, qualified_name, file_path, "
                           "start_line, end_line, properties FROM nodes "
-                          "WHERE (qualified_name LIKE ?1 OR qualified_name = ?2)";
+                          "WHERE substr('.' || replace(qualified_name,'::','.'), "
+                          "-length(?1)) = ?1 COLLATE NOCASE";
 
     sqlite3_stmt *stmt = NULL;
     int rc =
@@ -3215,15 +3260,27 @@ int cbm_store_find_nodes_by_qn_suffix(cbm_store_t *s, const char *project, const
         store_set_error_sqlite(s, "qn_suffix prepare");
         return CBM_STORE_ERR;
     }
-
+    char *term = malloc(strlen(suffix) + 2);
+    if (!term) {
+        sqlite3_finalize(stmt);
+        return CBM_STORE_ERR;
+    }
+    size_t pos = 0;
+    term[pos++] = '.';
+    for (const char *p = suffix; *p; p++) {
+        if (p[0] == ':' && p[1] == ':') {
+            term[pos++] = '.';
+            p++;
+        } else {
+            term[pos++] = *p;
+        }
+    }
+    term[pos] = '\0';
     if (project) {
         bind_text(stmt, SKIP_ONE, project);
-        bind_text(stmt, ST_COL_2, like_pattern);
-        bind_text(stmt, ST_COL_3, suffix);
-    } else {
-        bind_text(stmt, SKIP_ONE, like_pattern);
-        bind_text(stmt, ST_COL_2, suffix);
     }
+    bind_text(stmt, project ? ST_COL_2 : SKIP_ONE, term);
+    free(term);
 
     int cap = ST_INIT_CAP_8;
     int n = 0;
@@ -3591,6 +3648,52 @@ int cbm_store_find_edges_by_url_path(cbm_store_t *s, const char *project, const 
 
 /* ── RestoreFrom ───────────────────────────────────────────────── */
 
+/* Keep hand-written decisions, including their original timestamps and
+ * source hash. Use the live copy at publication time, not one captured
+ * before a potentially long parse. Do not publish on any read/write error. */
+int cbm_store_publish_index(cbm_store_t *live, cbm_store_t *staged, const char *project) {
+    if (!live || !staged || live == staged || !project) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *read = NULL;
+    sqlite3_stmt *write = NULL;
+    int result = CBM_STORE_ERR;
+    const char *select_sql = "SELECT project, summary, source_hash, created_at, updated_at "
+                             "FROM project_summaries WHERE project=?1";
+    const char *insert_sql = "INSERT OR REPLACE INTO project_summaries "
+                             "(project, summary, source_hash, created_at, updated_at) "
+                             "VALUES (?1,?2,?3,?4,?5)";
+    if (sqlite3_prepare_v2(live->db, select_sql, -1, &read, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(read, 1, project, -1, SQLITE_STATIC) != SQLITE_OK) {
+        goto done;
+    }
+    int rc = sqlite3_step(read);
+    if (rc == SQLITE_ROW) {
+        if (sqlite3_prepare_v2(staged->db, insert_sql, -1, &write, NULL) != SQLITE_OK) {
+            goto done;
+        }
+        for (int i = 0; i < sqlite3_column_count(read); i++) {
+            if (sqlite3_bind_value(write, i + 1, sqlite3_column_value(read, i)) != SQLITE_OK) {
+                goto done;
+            }
+        }
+        if (sqlite3_step(write) != SQLITE_DONE) {
+            goto done;
+        }
+        rc = sqlite3_step(read);
+    }
+    if (rc == SQLITE_DONE) {
+        result = CBM_STORE_OK;
+    }
+done:
+    sqlite3_finalize(write);
+    sqlite3_finalize(read);
+    /* SQLite holds the destination write transaction until every page has
+     * been copied. On a busy destination, I/O error or full disk the backup
+     * rolls back, and readers can continue using the previous generation. */
+    return result == CBM_STORE_OK ? cbm_store_restore_from(live, staged) : CBM_STORE_ERR;
+}
+
 int cbm_store_restore_from(cbm_store_t *dst, cbm_store_t *src) {
     if (!dst || !src) {
         return CBM_STORE_ERR;
@@ -3601,9 +3704,9 @@ int cbm_store_restore_from(cbm_store_t *dst, cbm_store_t *src) {
         return CBM_STORE_ERR;
     }
     int rc = sqlite3_backup_step(bk, CBM_NOT_FOUND); /* copy all pages */
-    sqlite3_backup_finish(bk);
+    int finish = sqlite3_backup_finish(bk);
 
-    if (rc != SQLITE_DONE) {
+    if (rc != SQLITE_DONE || finish != SQLITE_OK) {
         store_set_error(dst, "backup step failed");
         return CBM_STORE_ERR;
     }
@@ -4118,233 +4221,359 @@ void cbm_store_search_free(cbm_search_output_t *out) {
 
 /* ── BFS Traversal ──────────────────────────────────────────────── */
 
-static int bfs_collect_edges(cbm_store_t *s, int64_t start_id, const cbm_node_hop_t *visited,
-                             int visited_count, const char *types_clause, const char **edge_types,
-                             int edge_type_count, cbm_edge_info_t **out_edges,
-                             int *out_edge_count) {
-    /* Build ID set: root + all visited */
-    char id_set[CBM_SZ_4K];
-    int ilen = snprintf(id_set, sizeof(id_set), "%lld", (long long)start_id);
-    if (ilen >= (int)sizeof(id_set)) {
-        ilen = (int)sizeof(id_set) - SKIP_ONE;
+/* Index by the full SQLite rowid. Keep indices rather than borrowed pointers
+ * into visited: growing the queue must not invalidate the map. A negative
+ * position encodes a root as its index minus the number of roots. */
+typedef struct {
+    int position;
+    int64_t via;
+} bfs_entry_t;
+
+#define NAME bfs_index
+#define KEY_TY int64_t
+#define VAL_TY bfs_entry_t
+#include "../../internal/cbm/vendored/verstable/verstable.h"
+
+/* Sparse 64-bit node IDs to dense array offsets for graph algorithms. */
+#define NAME id_index
+#define KEY_TY int64_t
+#define VAL_TY int
+#include "../../internal/cbm/vendored/verstable/verstable.h"
+
+typedef struct {
+    cbm_store_t *store;
+    const cbm_node_t *roots;
+    int root_count;
+    const cbm_bfs_options_t *options;
+    cbm_traverse_result_t *result;
+    bfs_index seen;
+    int node_capacity;
+    int edge_capacity;
+} bfs_state_t;
+
+#define FOREIGN_IMPORT "CROSS_PACKAGE_IMPORTS"
+#define FOREIGN_DEPENDENCY "CROSS_PROJECT_DEPENDS"
+
+bool cbm_store_edge_uses_foreign_id(const char *type) {
+    return type && (strcmp(type, FOREIGN_IMPORT) == 0 || strcmp(type, FOREIGN_DEPENDENCY) == 0);
+}
+
+/* One indexed adjacency scan per expanded node, reusing the bound filter.
+ * The index (endpoint, type, rowid) also gives deterministic tie breaking. */
+static sqlite3_stmt *bfs_prepare(cbm_store_t *s, const cbm_bfs_options_t *opts, bool inbound) {
+    sqlite3_str *sql = sqlite3_str_new(s->db);
+    sqlite3_str_appendf(sql, "SELECT %s, id", inbound ? "source_id" : "target_id");
+    if (opts->edges != CBM_BFS_NODES) {
+        sqlite3_str_appendall(sql, ", type, properties, json_extract(properties,'$.confidence')");
     }
-    for (int i = 0; i < visited_count; i++) {
-        ilen += snprintf(id_set + ilen, sizeof(id_set) - (size_t)ilen, ",%lld",
-                         (long long)visited[i].node.id);
-        if (ilen >= (int)sizeof(id_set)) {
-            ilen = (int)sizeof(id_set) - SKIP_ONE;
+    sqlite3_str_appendf(sql, " FROM edges WHERE %s = ?1", inbound ? "target_id" : "source_id");
+    if (opts->edge_type_count > 0) {
+        sqlite3_str_appendall(sql, " AND type IN (?");
+        for (int i = 1; i < opts->edge_type_count; i++) {
+            sqlite3_str_appendall(sql, ",?");
         }
+        sqlite3_str_appendall(sql, ")");
+    } else {
+        /* Foreign target IDs can collide with local rowids. Resolve these
+         * relations through the federated lookup, never a wildcard walk. */
+        sqlite3_str_appendall(sql,
+                              " AND type NOT IN ('" FOREIGN_IMPORT "','" FOREIGN_DEPENDENCY "')");
     }
-
-    char edge_sql[ST_SQL_BUF];
-    snprintf(edge_sql, sizeof(edge_sql),
-             "SELECT n1.name, n2.name, e.type, e.source_id, e.target_id, e.properties "
-             "FROM edges e "
-             "JOIN nodes n1 ON n1.id = e.source_id "
-             "JOIN nodes n2 ON n2.id = e.target_id "
-             "WHERE e.source_id IN (%s) AND e.target_id IN (%s) "
-             "AND e.type IN (%s)",
-             id_set, id_set, types_clause);
-
-    sqlite3_stmt *estmt = NULL;
-    int rc = sqlite3_prepare_v2(s->db, edge_sql, CBM_NOT_FOUND, &estmt, NULL);
+    sqlite3_str_appendall(sql, " ORDER BY type, id");
+    char *query = sqlite3_str_finish(sql);
+    if (!query) {
+        store_set_error(s, "bfs: out of memory building adjacency query");
+        return NULL;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(s->db, query, -1, &stmt, NULL);
+    sqlite3_free(query);
+    for (int i = 0; rc == SQLITE_OK && i < opts->edge_type_count; i++) {
+        const char *type = opts->edge_types[i];
+        /* NULL never matches IN. A purely foreign filter must stay empty. */
+        rc = cbm_store_edge_uses_foreign_id(type) ? sqlite3_bind_null(stmt, i + 2)
+                                                  : bind_text(stmt, i + 2, type);
+    }
     if (rc != SQLITE_OK) {
-        *out_edges = NULL;
-        *out_edge_count = 0;
+        store_set_error_sqlite(s, "bfs prepare");
+        sqlite3_finalize(stmt);
+        return NULL;
+    }
+    return stmt;
+}
+
+static bool bfs_append_edge(bfs_state_t *b, sqlite3_stmt *stmt, const cbm_node_t *from,
+                            const cbm_node_t *to) {
+    cbm_traverse_result_t *out = b->result;
+    if (out->edge_count == b->edge_capacity) {
+        size_t cap = b->edge_capacity ? (size_t)b->edge_capacity * 2 : ST_INIT_CAP_16;
+        if (cap > INT_MAX || cap > SIZE_MAX / sizeof(*out->edges)) {
+            return false;
+        }
+        cbm_edge_info_t *grown = realloc(out->edges, cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        out->edges = grown;
+        b->edge_capacity = (int)cap;
+    }
+    cbm_edge_info_t *edge = &out->edges[out->edge_count++];
+    edge->source_id = from->id;
+    edge->target_id = to->id;
+    edge->from_name = heap_strdup(from->name);
+    edge->to_name = heap_strdup(to->name);
+    edge->type = heap_strdup((const char *)sqlite3_column_text(stmt, ST_COL_2));
+    const char *properties = (const char *)sqlite3_column_text(stmt, ST_COL_3);
+    edge->properties_json = heap_strdup(properties);
+    int kind = sqlite3_column_type(stmt, ST_COL_4);
+    edge->confidence = kind == SQLITE_FLOAT || kind == SQLITE_INTEGER
+                           ? sqlite3_column_double(stmt, ST_COL_4)
+                           : 1.0;
+    return edge->from_name && edge->to_name && edge->type && (!properties || edge->properties_json);
+}
+
+static const cbm_node_t *bfs_node(const bfs_state_t *b, int position) {
+    return position < 0 ? &b->roots[position + b->root_count] : &b->result->visited[position].node;
+}
+
+/* Queue a node at most once. Keep the original root positions in the index
+ * when a nonempty cycle reaches a root: emit it, but never expand it again. */
+static int bfs_discover(bfs_state_t *b, int64_t id, int64_t edge_id, bfs_index_itr it, int parent,
+                        int hop) {
+    cbm_traverse_result_t *out = b->result;
+    cbm_node_t node = {0};
+    int rc = cbm_store_find_node_by_id(b->store, id, &node);
+    if (rc != CBM_STORE_OK) {
+        return rc;
+    }
+    /* Look one real node past the limit to distinguish exact fit from truncation. */
+    if (b->options->max_results >= 0 && out->visited_count >= b->options->max_results) {
+        cbm_node_free_fields(&node);
+        out->truncated = true;
         return CBM_STORE_OK;
     }
-
-    if (edge_type_count > 0) {
-        for (int i = 0; i < edge_type_count; i++) {
-            bind_text(estmt, i + SKIP_ONE, edge_types[i]);
+    if (out->visited_count == b->node_capacity) {
+        size_t cap = b->node_capacity ? (size_t)b->node_capacity * 2 : ST_INIT_CAP_16;
+        cbm_node_hop_t *grown = cap <= INT_MAX && cap <= SIZE_MAX / sizeof(*grown)
+                                    ? realloc(out->visited, cap * sizeof(*grown))
+                                    : NULL;
+        if (!grown) {
+            cbm_node_free_fields(&node);
+            store_set_error(b->store, "bfs: out of memory growing queue");
+            return CBM_STORE_ERR;
         }
+        out->visited = grown;
+        b->node_capacity = (int)cap;
+    }
+    int index = out->visited_count++;
+    int root_index = parent < 0 ? parent + b->root_count : out->visited[parent].root_index;
+    out->visited[index] = (cbm_node_hop_t){.node = node, .hop = hop, .root_index = root_index};
+    if (!bfs_index_is_end(it)) {
+        it.data->val.via = edge_id;
     } else {
-        bind_text(estmt, SKIP_ONE, "CALLS");
-    }
-
-    int ecap = ST_INIT_CAP_8;
-    int en = 0;
-    cbm_edge_info_t *edges = malloc(ecap * sizeof(cbm_edge_info_t));
-
-    int scan_rc14;
-    while ((scan_rc14 = sqlite3_step(estmt)) == SQLITE_ROW) {
-        if (en >= ecap) {
-            ecap *= ST_GROWTH;
-            edges = safe_realloc(edges, ecap * sizeof(cbm_edge_info_t));
+        bfs_entry_t entry = {.position = index, .via = edge_id};
+        if (bfs_index_is_end(bfs_index_insert(&b->seen, id, entry))) {
+            store_set_error(b->store, "bfs: out of memory growing visited set");
+            return CBM_STORE_ERR;
         }
-        edges[en].from_name = heap_strdup((const char *)sqlite3_column_text(estmt, 0));
-        edges[en].to_name = heap_strdup((const char *)sqlite3_column_text(estmt, SKIP_ONE));
-        edges[en].type = heap_strdup((const char *)sqlite3_column_text(estmt, CBM_SZ_2));
-        edges[en].confidence = (double)SKIP_ONE;
-        edges[en].source_id = sqlite3_column_int64(estmt, ST_COL_3);
-        edges[en].target_id = sqlite3_column_int64(estmt, ST_COL_4);
-        edges[en].properties_json = heap_strdup((const char *)sqlite3_column_text(estmt, CBM_SZ_5));
-        en++;
     }
-    if (scan_rc14 != SQLITE_DONE) { /* SCANCHK:14:estmt */
-        store_set_error_sqlite(s, "row scan aborted");
-        sqlite3_finalize(estmt);
-        *out_edges = edges;
-        *out_edge_count = en;
-        return CBM_STORE_ERR;
-    }
-    sqlite3_finalize(estmt);
-
-    *out_edges = edges;
-    *out_edge_count = en;
     return CBM_STORE_OK;
 }
 
-/* Build parameterized placeholder list "?1,?2,?3" for N edge types. */
-static void bfs_build_types_clause(int edge_type_count, char *buf, int buf_sz) {
-    if (edge_type_count <= 0) {
-        snprintf(buf, buf_sz, "?1");
-        return;
+/* Search and induced-edge collection share the same prepared statements.
+ * Only the latter scans the last level, and never expands the search. */
+static int bfs_scan(bfs_state_t *b, sqlite3_stmt *stmt, bool inbound, int position, int hop,
+                    bool induced) {
+    cbm_traverse_result_t *out = b->result;
+    const cbm_bfs_options_t *opts = b->options;
+    /* Copy the small descriptor; realloc below can move the queue. */
+    cbm_node_t current = *bfs_node(b, position);
+    bfs_entry_t origin = bfs_index_get(&b->seen, current.id).data->val;
+    if (origin.position != position) {
+        return CBM_STORE_OK; /* duplicate root or a cycle back to a root */
     }
-    int tlen = 0;
-    for (int i = 0; i < edge_type_count; i++) {
-        if (i > 0) {
-            tlen += snprintf(buf + tlen, buf_sz - tlen, ",");
-            if (tlen >= buf_sz) {
-                tlen = buf_sz - SKIP_ONE;
+    sqlite3_reset(stmt);
+    int rc = sqlite3_bind_int64(stmt, 1, current.id);
+    if (rc != SQLITE_OK) {
+        store_set_error_sqlite(b->store, "bfs bind");
+        return CBM_STORE_ERR;
+    }
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(stmt, 0);
+        int64_t edge_id = sqlite3_column_int64(stmt, 1);
+        bfs_index_itr it = bfs_index_get(&b->seen, id);
+        bool known = !bfs_index_is_end(it);
+        const cbm_node_t *next;
+        if (induced) {
+            if (!known || edge_id == it.data->val.via || edge_id == origin.via) {
+                continue; /* outside the result, or already emitted as a tree edge */
+            }
+            if (opts->exclude_roots && position < 0 && it.data->val.position < 0) {
+                continue;
+            }
+            if (opts->max_edges > 0 && out->edge_count >= opts->max_edges) {
+                out->truncated = true;
+                return CBM_STORE_OK;
+            }
+            next = bfs_node(b, it.data->val.position);
+        } else {
+            /* Do not reuse the same relationship in reverse on an undirected
+             * walk. Directed self-loops and real cycles still reach the root. */
+            if (known && (opts->exclude_roots || it.data->val.position >= 0 ||
+                          it.data->val.via != 0 || (position >= 0 && edge_id == origin.via))) {
+                continue;
+            }
+            int found = bfs_discover(b, id, edge_id, it, position, hop);
+            if (found == CBM_STORE_NOT_FOUND) {
+                continue;
+            }
+            if (found != CBM_STORE_OK || out->truncated) {
+                return found;
+            }
+            if (opts->edges == CBM_BFS_NODES) {
+                continue;
+            }
+            next = &out->visited[out->visited_count - 1].node;
+        }
+        if (!bfs_append_edge(b, stmt, inbound ? next : &current, inbound ? &current : next)) {
+            store_set_error(b->store, "bfs: out of memory collecting edges");
+            return CBM_STORE_ERR;
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        store_set_error_sqlite(b->store, "bfs scan");
+        return CBM_STORE_ERR;
+    }
+    return CBM_STORE_OK;
+}
+
+int cbm_store_traverse(cbm_store_t *s, const cbm_node_t *roots, int root_count,
+                       const cbm_bfs_options_t *opts, cbm_traverse_result_t *out) {
+    if (!out) {
+        return CBM_STORE_ERR;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!s || !s->db || !opts || root_count < 0 || (root_count && !roots) ||
+        opts->edge_type_count < 0 || (opts->edge_type_count && !opts->edge_types) ||
+        opts->edge_type_count >= sqlite3_limit(s->db, SQLITE_LIMIT_VARIABLE_NUMBER, -1) ||
+        (opts->max_edges > 0 && (opts->max_results < 0 || opts->max_edges < opts->max_results))) {
+        return CBM_STORE_ERR;
+    }
+    if (root_count == 0 || opts->max_depth <= 0) {
+        return CBM_STORE_OK;
+    }
+    bool inbound = opts->direction && strcmp(opts->direction, "inbound") == 0;
+    bool any = opts->direction && strcmp(opts->direction, "any") == 0;
+    /* Hold a single read snapshot across adjacency scans. BEGIN IMMEDIATE
+     * would acquire a writer lock and fail on read-only query connections.
+     * A caller-owned transaction must remain open on both success and error. */
+    bool own_snapshot = sqlite3_get_autocommit(s->db) != 0;
+    if (own_snapshot && exec_sql(s, "BEGIN;") != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *primary = bfs_prepare(s, opts, inbound);
+    sqlite3_stmt *reverse = any ? bfs_prepare(s, opts, true) : NULL;
+    bfs_state_t b = {
+        .store = s, .roots = roots, .root_count = root_count, .options = opts, .result = out};
+    bfs_index_init(&b.seen);
+    int rc = CBM_STORE_ERR;
+    if (!primary || (any && !reverse)) {
+        goto done;
+    }
+    for (int i = 0; i < root_count; i++) {
+        bfs_entry_t entry = {.position = i - root_count};
+        if (bfs_index_is_end(bfs_index_get(&b.seen, roots[i].id)) &&
+            bfs_index_is_end(bfs_index_insert(&b.seen, roots[i].id, entry))) {
+            store_set_error(s, "bfs: out of memory");
+            goto done;
+        }
+    }
+    /* Roots are the complete level zero. visited doubles as a FIFO, so the
+     * first discovery of an ID is its shortest path from ANY origin. */
+    rc = CBM_STORE_OK;
+    for (int i = -root_count; i < out->visited_count && !out->truncated; i++) {
+        int depth = i < 0 ? 0 : out->visited[i].hop;
+        if (depth >= opts->max_depth) {
+            break;
+        }
+        rc = bfs_scan(&b, primary, inbound, i, depth + 1, false);
+        if (rc == CBM_STORE_OK && any && !out->truncated) {
+            rc = bfs_scan(&b, reverse, true, i, depth + 1, false);
+        }
+        if (rc != CBM_STORE_OK) {
+            goto done;
+        }
+    }
+    if (opts->edges == CBM_BFS_INDUCED && out->visited_count) {
+        /* Preserve non-tree links, including those between last-level nodes.
+         * Only one direction is needed, even for an undirected search. */
+        bool nodes_truncated = out->truncated;
+        out->truncated = false;
+        for (int i = -root_count; i < out->visited_count && !out->truncated; i++) {
+            rc = bfs_scan(&b, primary, inbound, i, 0, true);
+            if (rc != CBM_STORE_OK) {
+                goto done;
             }
         }
-        tlen += snprintf(buf + tlen, buf_sz - tlen, "?%d", i + SKIP_ONE);
-        if (tlen >= buf_sz) {
-            tlen = buf_sz - SKIP_ONE;
+        out->truncated |= nodes_truncated;
+    }
+done:
+    sqlite3_finalize(primary);
+    sqlite3_finalize(reverse);
+    bfs_index_cleanup(&b.seen);
+    if (own_snapshot) {
+        if (rc == CBM_STORE_OK) {
+            rc = cbm_store_commit(s);
+        }
+        if (rc != CBM_STORE_OK && !sqlite3_get_autocommit(s->db)) {
+            cbm_store_rollback(s);
         }
     }
+    if (rc != CBM_STORE_OK) {
+        cbm_store_traverse_free(out);
+    }
+    return rc;
 }
 
 int cbm_store_bfs(cbm_store_t *s, int64_t start_id, const char *direction, const char **edge_types,
                   int edge_type_count, int max_depth, int max_results, cbm_traverse_result_t *out) {
+    if (!out) {
+        return CBM_STORE_ERR;
+    }
     memset(out, 0, sizeof(*out));
-
+    if (!s) {
+        return CBM_STORE_ERR;
+    }
     cbm_node_t root = {0};
     int rc = cbm_store_find_node_by_id(s, start_id, &root);
     if (rc != CBM_STORE_OK) {
         return rc;
     }
-    out->root = root;
-
-    char types_clause[CBM_SZ_512];
-    bfs_build_types_clause(edge_type_count, types_clause, (int)sizeof(types_clause));
-
-    /* Build recursive CTE for BFS */
-    char sql[CBM_SZ_4K];
-    const char *join_cond;
-    const char *next_id;
-    bool is_inbound = (direction != NULL) && (strcmp(direction, "inbound") == 0);
-
-    if (is_inbound) {
-        join_cond = "e.target_id = bfs.node_id";
-        next_id = "e.source_id";
+    const char *calls = "CALLS";
+    cbm_bfs_options_t opts = {
+        .direction = direction,
+        .edge_types = edge_type_count > 0 ? edge_types : &calls,
+        .edge_type_count = edge_type_count > 0 ? edge_type_count : 1,
+        .max_depth = max_depth,
+        .max_results = max_results,
+        .edges = CBM_BFS_INDUCED,
+    };
+    rc = cbm_store_traverse(s, &root, 1, &opts, out);
+    if (rc == CBM_STORE_OK) {
+        out->root = root;
     } else {
-        join_cond = "e.source_id = bfs.node_id";
-        next_id = "e.target_id";
+        cbm_node_free_fields(&root);
     }
-
-    snprintf(sql, sizeof(sql),
-             /* SHORTEST-PATH semantics: the UNION dedupes (node, hop) PAIRS,
-              * so a single self-loop minted every hop level for every node it
-              * could reach — walk-padding that fabricated *k..k Cypher matches
-              * of arbitrary length and exploded the row set to nodes x depth
-              * (#797). MIN(hop) GROUP BY node returns each node once at its
-              * minimal distance. */
-             "WITH RECURSIVE bfs(node_id, hop) AS ("
-             "  SELECT %lld, 0"
-             "  UNION"
-             "  SELECT %s, bfs.hop + 1"
-             "  FROM bfs"
-             "  JOIN edges e ON %s"
-             "  WHERE e.type IN (%s) AND bfs.hop < %d"
-             ")"
-             "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-             "n.file_path, n.start_line, n.end_line, n.properties, MIN(bfs.hop) AS hop "
-             "FROM bfs "
-             "JOIN nodes n ON n.id = bfs.node_id "
-             "WHERE bfs.hop > 0 " /* exclude root at hop 0 (self via a loop still appears) */
-             "GROUP BY n.id "
-             "ORDER BY hop "
-             "LIMIT %d;",
-             (long long)start_id, next_id, join_cond, types_clause, max_depth, max_results);
-
-    sqlite3_stmt *stmt = NULL;
-    rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        store_set_error_sqlite(s, "bfs prepare");
-        return CBM_STORE_ERR;
-    }
-
-    /* Bind edge type parameters */
-    if (edge_type_count > 0) {
-        for (int i = 0; i < edge_type_count; i++) {
-            bind_text(stmt, i + SKIP_ONE, edge_types[i]);
-        }
-    } else {
-        bind_text(stmt, SKIP_ONE, "CALLS");
-    }
-
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    cbm_node_hop_t *visited = malloc(cap * sizeof(cbm_node_hop_t));
-
-    int scan_rc15;
-    while ((scan_rc15 = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (n >= cap) {
-            cap *= ST_GROWTH;
-            visited = safe_realloc(visited, cap * sizeof(cbm_node_hop_t));
-        }
-        scan_node(stmt, &visited[n].node);
-        visited[n].hop = sqlite3_column_int(stmt, ST_COL_9);
-        n++;
-    }
-    if (scan_rc15 != SQLITE_DONE) { /* SCANCHK:15:stmt */
-        store_set_error_sqlite(s, "row scan aborted");
-        sqlite3_finalize(stmt);
-        out->visited = visited;
-        out->visited_count = n;
-        return CBM_STORE_ERR;
-    }
-
-    sqlite3_finalize(stmt);
-
-    out->visited = visited;
-    out->visited_count = n;
-
-    /* Collect edges between visited nodes (including root) */
-    if (n > 0) {
-        bfs_collect_edges(s, start_id, out->visited, n, types_clause, edge_types, edge_type_count,
-                          &out->edges, &out->edge_count);
-    } else {
-        out->edges = NULL;
-        out->edge_count = 0;
-    }
-
-    return CBM_STORE_OK;
+    return rc;
 }
 
 void cbm_store_traverse_free(cbm_traverse_result_t *out) {
     if (!out) {
         return;
     }
-    /* Free root */
-    safe_str_free(&out->root.project);
-    safe_str_free(&out->root.label);
-    safe_str_free(&out->root.name);
-    safe_str_free(&out->root.qualified_name);
-    safe_str_free(&out->root.file_path);
-    safe_str_free(&out->root.properties_json);
-
-    /* Free visited */
+    cbm_node_free_fields(&out->root);
     for (int i = 0; i < out->visited_count; i++) {
-        cbm_node_hop_t *h = &out->visited[i];
-        safe_str_free(&h->node.project);
-        safe_str_free(&h->node.label);
-        safe_str_free(&h->node.name);
-        safe_str_free(&h->node.qualified_name);
-        safe_str_free(&h->node.file_path);
-        safe_str_free(&h->node.properties_json);
+        cbm_node_free_fields(&out->visited[i].node);
     }
     free(out->visited);
 
@@ -4421,35 +4650,44 @@ cbm_impact_summary_t cbm_build_impact_summary(const cbm_node_hop_t *hops, int ho
 
 int cbm_deduplicate_hops(const cbm_node_hop_t *hops, int hop_count, cbm_node_hop_t **out,
                          int *out_count) {
+    if (!out || !out_count) {
+        return CBM_STORE_ERR;
+    }
     *out = NULL;
     *out_count = 0;
     if (hop_count == 0) {
         return CBM_STORE_OK;
     }
-
-    /* Simple O(n²) dedup — keep minimum hop per node ID */
-    cbm_node_hop_t *result = malloc(hop_count * sizeof(cbm_node_hop_t));
-    int n = 0;
-
-    for (int i = 0; i < hop_count; i++) {
-        int found = ST_FOUND;
-        for (int j = 0; j < n; j++) {
-            if (result[j].node.id == hops[i].node.id) {
-                found = j;
-                break;
-            }
-        }
-        if (found >= 0) {
-            if (hops[i].hop < result[found].hop) {
-                result[found].hop = hops[i].hop;
-            }
-        } else {
-            result[n] = hops[i];
-            n++;
-        }
+    if (!hops || hop_count < 0 || (size_t)hop_count > SIZE_MAX / sizeof(*hops)) {
+        return CBM_STORE_ERR;
     }
-
-    *out = safe_realloc(result, n * sizeof(cbm_node_hop_t));
+    cbm_node_hop_t *result = malloc((size_t)hop_count * sizeof(*result));
+    if (!result) {
+        return CBM_STORE_ERR;
+    }
+    id_index seen;
+    id_index_init(&seen);
+    int n = 0;
+    for (int i = 0; i < hop_count; i++) {
+        int64_t id = hops[i].node.id;
+        id_index_itr it = id_index_get(&seen, id);
+        if (!id_index_is_end(it)) {
+            cbm_node_hop_t *existing = &result[it.data->val];
+            if (hops[i].hop < existing->hop) {
+                existing->hop = hops[i].hop;
+                existing->root_index = hops[i].root_index;
+            }
+            continue;
+        }
+        if (id_index_is_end(id_index_insert(&seen, id, n))) {
+            id_index_cleanup(&seen);
+            free(result);
+            return CBM_STORE_ERR;
+        }
+        result[n++] = hops[i];
+    }
+    id_index_cleanup(&seen);
+    *out = result;
     *out_count = n;
     return CBM_STORE_OK;
 }
@@ -6348,66 +6586,6 @@ static int arch_file_tree(cbm_store_t *s, const char *project, const char *path,
 
 /* ── Louvain community detection ───────────────────────────────── */
 
-/* Build deduplicated, normalized edge weight arrays from raw edges.
- * Returns total number of unique edges in *out_wn. */
-/* Find the index of a node ID in the nodes array, or -1. */
-static int louvain_node_index(const int64_t *nodes, int n, int64_t id) {
-    for (int i = 0; i < n; i++) {
-        if (nodes[i] == id) {
-            return i;
-        }
-    }
-    return CBM_NOT_FOUND;
-}
-
-static void louvain_build_weights(const int64_t *nodes, int n, const cbm_louvain_edge_t *edges,
-                                  int edge_count, int **out_wsi, int **out_wdi, double **out_ww,
-                                  int *out_wn) {
-    int wcap = edge_count > 0 ? edge_count : SKIP_ONE;
-    int wn = 0;
-    int *wsi = malloc(wcap * sizeof(int));
-    int *wdi = malloc(wcap * sizeof(int));
-    double *ww = malloc(wcap * sizeof(double));
-
-    for (int e = 0; e < edge_count; e++) {
-        int si = louvain_node_index(nodes, n, edges[e].src);
-        int di = louvain_node_index(nodes, n, edges[e].dst);
-        if (si < 0 || di < 0 || si == di) {
-            continue;
-        }
-        if (si > di) {
-            int tmp = si;
-            si = di;
-            di = tmp;
-        }
-        int found = ST_FOUND;
-        for (int i = 0; i < wn; i++) {
-            if (wsi[i] == si && wdi[i] == di) {
-                found = i;
-                break;
-            }
-        }
-        if (found >= 0) {
-            ww[found] += (double)SKIP_ONE;
-        } else {
-            if (wn >= wcap) {
-                wcap *= ST_GROWTH;
-                wsi = safe_realloc(wsi, wcap * sizeof(int));
-                wdi = safe_realloc(wdi, wcap * sizeof(int));
-                ww = safe_realloc(ww, wcap * sizeof(double));
-            }
-            wsi[wn] = si;
-            wdi[wn] = di;
-            ww[wn] = (double)SKIP_ONE;
-            wn++;
-        }
-    }
-    *out_wsi = wsi;
-    *out_wdi = wdi;
-    *out_ww = ww;
-    *out_wn = wn;
-}
-
 enum { LEIDEN_MAX_LEVELS = 64, LEIDEN_MOVE_PASS_CAP = 100 };
 
 /* Weighted undirected graph in CSR form. Each undirected edge is stored as
@@ -6436,64 +6614,105 @@ static void lg_free(cbm_lg_t *g) {
     g->k = NULL;
 }
 
-/* Build a CSR graph from a deduplicated undirected edge list. */
-static int lg_build(int n, const int *wsi, const int *wdi, const double *ww, int wn,
+/* Build the undirected CSR in expected O(V + E) time. First place both
+ * endpoints of every valid edge in input order, then compact each row in
+ * place. The first occurrence wins ties, as in the original weighted list. */
+static int lg_build(const int64_t *nodes, int n, const cbm_louvain_edge_t *edges, int edge_count,
                     cbm_lg_t *out) {
     int *off = calloc((size_t)n + 1, sizeof(int));
     double *k = calloc((size_t)n, sizeof(double));
-    int *fill = malloc((size_t)n * sizeof(int));
-    if (!off || !k || !fill) {
-        free(off);
-        free(k);
-        free(fill);
-        return CBM_NOT_FOUND;
-    }
-    for (int e = 0; e < wn; e++) {
-        off[wsi[e] + 1]++;
-        off[wdi[e] + 1]++;
+    int *cursor = malloc((size_t)n * sizeof(int));
+    int *nbr = NULL;
+    double *w = NULL;
+    id_index ids;
+    id_index_init(&ids);
+    if (!off || !k || !cursor || !id_index_reserve(&ids, (size_t)n)) {
+        goto fail;
     }
     for (int i = 0; i < n; i++) {
-        off[i + 1] += off[i];
+        if (id_index_is_end(id_index_get(&ids, nodes[i])) &&
+            id_index_is_end(id_index_insert(&ids, nodes[i], i))) {
+            goto fail;
+        }
     }
-    int total = off[n];
-    int *nbr = malloc((size_t)(total > 0 ? total : 1) * sizeof(int));
-    double *w = malloc((size_t)(total > 0 ? total : 1) * sizeof(double));
-    if (!nbr || !w) {
-        free(off);
-        free(k);
-        free(fill);
-        free(nbr);
-        free(w);
-        return CBM_NOT_FOUND;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int e = 0; e < edge_count; e++) {
+            id_index_itr src = id_index_get(&ids, edges[e].src);
+            id_index_itr dst = id_index_get(&ids, edges[e].dst);
+            if (id_index_is_end(src) || id_index_is_end(dst) || src.data->val == dst.data->val) {
+                continue;
+            }
+            int a = src.data->val;
+            int b = dst.data->val;
+            if (pass == 0) {
+                off[a + 1]++;
+                off[b + 1]++;
+            } else {
+                nbr[cursor[a]++] = b;
+                nbr[cursor[b]++] = a;
+            }
+        }
+        if (pass == 0) {
+            for (int i = 0; i < n; i++) {
+                k[i] = off[i + 1];
+                off[i + 1] += off[i];
+                cursor[i] = off[i];
+            }
+            size_t total = (size_t)off[n];
+            if (total > SIZE_MAX / sizeof(*w)) {
+                goto fail;
+            }
+            if (total) {
+                nbr = malloc(total * sizeof(*nbr));
+                w = malloc(total * sizeof(*w));
+                if (!nbr || !w) {
+                    goto fail;
+                }
+            }
+        }
     }
-    memcpy(fill, off, (size_t)n * sizeof(int));
-    for (int e = 0; e < wn; e++) {
-        int a = wsi[e];
-        int b = wdi[e];
-        double we = ww[e];
-        nbr[fill[a]] = b;
-        w[fill[a]] = we;
-        fill[a]++;
-        nbr[fill[b]] = a;
-        w[fill[b]] = we;
-        fill[b]++;
-        k[a] += we;
-        k[b] += we;
+    id_index_cleanup(&ids);
+
+    /* Reuse the write cursors as last-seen positions. Positions before
+     * this row belong to a different source and cannot be duplicates. */
+    for (int i = 0; i < n; i++) {
+        cursor[i] = -1;
     }
-    free(fill);
-    out->n = n;
-    out->off = off;
-    out->nbr = nbr;
-    out->w = w;
-    out->k = k;
+    int written = 0;
+    for (int i = 0; i < n; i++) {
+        int begin = off[i];
+        off[i] = written;
+        for (int j = begin; j < off[i + 1]; j++) {
+            int v = nbr[j];
+            if (cursor[v] < off[i]) {
+                cursor[v] = written;
+                nbr[written] = v;
+                w[written++] = 1.0;
+            } else {
+                w[cursor[v]] += 1.0;
+            }
+        }
+    }
+    off[n] = written;
+    free(cursor);
+    *out = (cbm_lg_t){.n = n, .off = off, .nbr = nbr, .w = w, .k = k};
     return CBM_STORE_OK;
+
+fail:
+    id_index_cleanup(&ids);
+    free(off);
+    free(k);
+    free(cursor);
+    free(nbr);
+    free(w);
+    return CBM_STORE_ERR;
 }
 
 /* Local-moving phase: greedily move each node to the neighbouring community
  * with the highest modularity gain, using a work queue seeded with every node
  * and re-queueing only the neighbours of a node that actually moved. Mutates
  * comm[] in place. */
-static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom) {
+static int leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom) {
     int n = g->n;
     double *stot = calloc((size_t)n, sizeof(double));
     double *acc = calloc((size_t)n, sizeof(double));
@@ -6506,7 +6725,7 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
         free(queue);
         free(dirty);
         free(inq);
-        return;
+        return CBM_STORE_ERR;
     }
     for (int i = 0; i < n; i++) {
         stot[comm[i]] += g->k[i];
@@ -6515,7 +6734,7 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
     }
     int qhead = 0;
     int qcount = n;
-    long cap = (long)n * LEIDEN_MOVE_PASS_CAP + LEIDEN_MAX_LEVELS;
+    int64_t cap = (int64_t)n * LEIDEN_MOVE_PASS_CAP + LEIDEN_MAX_LEVELS;
     while (qcount > 0 && cap-- > 0) {
         int v = queue[qhead];
         qhead = (qhead + 1) % n;
@@ -6567,13 +6786,14 @@ static void leiden_move(const cbm_lg_t *g, int *comm, double gamma, double twom)
     free(queue);
     free(dirty);
     free(inq);
+    return CBM_STORE_OK;
 }
 
 /* Compact community labels in comm[] to the dense range [0, returned count). */
 static int leiden_relabel(int *comm, int n) {
     int *map = malloc((size_t)n * sizeof(int));
     if (!map) {
-        return n;
+        return CBM_STORE_ERR;
     }
     for (int i = 0; i < n; i++) {
         map[i] = CBM_NOT_FOUND;
@@ -6608,10 +6828,7 @@ static int leiden_refine(const cbm_lg_t *g, const int *comm, double gamma, doubl
         free(acc);
         free(rsize);
         free(dirty);
-        for (int i = 0; i < n; i++) {
-            refined[i] = i;
-        }
-        return leiden_relabel(refined, n);
+        return CBM_STORE_ERR;
     }
     for (int i = 0; i < n; i++) {
         refined[i] = i;
@@ -6790,9 +7007,17 @@ static int leiden_aggregate(const cbm_lg_t *g, const int *refined, int r_count, 
 
 int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *edges,
                int edge_count, double resolution, cbm_louvain_result_t **out, int *out_count) {
-    if (node_count <= 0) {
-        *out = NULL;
-        *out_count = 0;
+    if (!out || !out_count) {
+        return CBM_STORE_ERR;
+    }
+    *out = NULL;
+    *out_count = 0;
+    /* CSR offsets count both directions of every input edge. */
+    if (node_count < 0 || (node_count && !nodes) || edge_count < 0 || (edge_count && !edges) ||
+        edge_count > INT_MAX / 2 || (size_t)node_count > SIZE_MAX / sizeof(**out)) {
+        return CBM_STORE_ERR;
+    }
+    if (node_count == 0) {
         return CBM_STORE_OK;
     }
     int n = node_count;
@@ -6807,19 +7032,13 @@ int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *e
         result[i].community = i;
     }
 
-    /* Build deduplicated undirected edge weights, then a CSR graph. */
-    int *wsi;
-    int *wdi;
-    double *ww;
-    int wn;
-    louvain_build_weights(nodes, n, edges, edge_count, &wsi, &wdi, &ww, &wn);
-    cbm_lg_t g;
-    int built = (wn > 0) ? lg_build(n, wsi, wdi, ww, wn, &g) : CBM_NOT_FOUND;
-    free(wsi);
-    free(wdi);
-    free(ww);
-    if (built != CBM_STORE_OK) {
-        /* No edges (or allocation failure): every node is its own community. */
+    cbm_lg_t g = {0};
+    if (edge_count && lg_build(nodes, n, edges, edge_count, &g) != CBM_STORE_OK) {
+        free(result);
+        return CBM_STORE_ERR;
+    }
+    if (!g.off || !g.off[n]) {
+        lg_free(&g);
         *out = result;
         *out_count = n;
         return CBM_STORE_OK;
@@ -6832,13 +7051,8 @@ int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *e
 
     int *orig = malloc((size_t)n * sizeof(int)); /* original node -> current graph node */
     int *comm = malloc((size_t)n * sizeof(int));
-    if (twom <= 0.0 || !orig || !comm) {
-        free(orig);
-        free(comm);
-        lg_free(&g);
-        *out = result;
-        *out_count = n;
-        return CBM_STORE_OK;
+    if (!orig || !comm) {
+        goto fail;
     }
     for (int i = 0; i < n; i++) {
         orig[i] = i;
@@ -6846,29 +7060,38 @@ int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *e
     }
 
     for (int level = 0; level < LEIDEN_MAX_LEVELS; level++) {
-        leiden_move(&g, comm, gamma, twom);
+        if (leiden_move(&g, comm, gamma, twom) != CBM_STORE_OK) {
+            goto fail;
+        }
         int c_count = leiden_relabel(comm, g.n);
+        if (c_count < 0) {
+            goto fail;
+        }
         if (c_count >= g.n) {
             break; /* every node already isolated — nothing to coarsen */
         }
         int *refined = malloc((size_t)g.n * sizeof(int));
         if (!refined) {
-            break;
+            goto fail;
         }
         int r_count = leiden_refine(&g, comm, gamma, twom, refined);
+        if (r_count < 0) {
+            free(refined);
+            goto fail;
+        }
         if (r_count >= g.n) {
             free(refined);
             break; /* refinement cannot reduce the graph further */
-        }
-        for (int i = 0; i < n; i++) {
-            orig[i] = refined[orig[i]];
         }
         cbm_lg_t g2;
         int *seed = malloc((size_t)r_count * sizeof(int));
         if (!seed || leiden_aggregate(&g, refined, r_count, comm, &g2, seed) != CBM_STORE_OK) {
             free(seed);
             free(refined);
-            break;
+            goto fail;
+        }
+        for (int i = 0; i < n; i++) {
+            orig[i] = refined[orig[i]];
         }
         free(refined);
         lg_free(&g);
@@ -6886,6 +7109,13 @@ int cbm_leiden(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *e
     *out = result;
     *out_count = n;
     return CBM_STORE_OK;
+
+fail:
+    free(comm);
+    free(orig);
+    lg_free(&g);
+    free(result);
+    return CBM_STORE_ERR;
 }
 
 int cbm_louvain(const int64_t *nodes, int node_count, const cbm_louvain_edge_t *edges,

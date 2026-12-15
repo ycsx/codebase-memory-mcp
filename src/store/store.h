@@ -110,6 +110,9 @@ int cbm_store_find_edges_by_url_path(cbm_store_t *s, const char *project, const 
 /* Restore database from another store (backup API). */
 int cbm_store_restore_from(cbm_store_t *dst, cbm_store_t *src);
 
+/* Publish a completed index, retaining the live project's ADR. */
+int cbm_store_publish_index(cbm_store_t *live, cbm_store_t *staged, const char *project);
+
 /* ── Search ─────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -150,7 +153,8 @@ typedef struct {
 
 typedef struct {
     cbm_node_t node;
-    int hop; /* BFS depth from root */
+    int hop;        /* BFS depth from root */
+    int root_index; /* Origin in the caller's roots array for this shortest path. */
 } cbm_node_hop_t;
 
 typedef struct {
@@ -169,7 +173,25 @@ typedef struct {
     int visited_count;
     cbm_edge_info_t *edges;
     int edge_count;
+    bool truncated; /* At least one eligible node or induced edge was omitted. */
 } cbm_traverse_result_t;
+
+typedef enum {
+    CBM_BFS_NODES,   /* No edge payloads. */
+    CBM_BFS_TREE,    /* edges[i] led to visited[i] at its minimum distance. */
+    CBM_BFS_INDUCED, /* Tree first, then other edges between selected nodes. */
+} cbm_bfs_edges_t;
+
+typedef struct {
+    const char *direction;         /* "inbound", "outbound" (default), or "any" */
+    const char *const *edge_types; /* Zero types means all relationships. */
+    int edge_type_count;
+    int max_depth;
+    int max_results;    /* Negative means unlimited. */
+    bool exclude_roots; /* Otherwise report a root once if reached by a cycle. */
+    cbm_bfs_edges_t edges;
+    int max_edges; /* Optional induced edge cap, at least max_results if set. */
+} cbm_bfs_options_t;
 
 /* ── Schema introspection ───────────────────────────────────────── */
 
@@ -407,6 +429,10 @@ int cbm_store_find_edges_by_target(cbm_store_t *s, int64_t target_id, cbm_edge_t
 int cbm_store_find_edges_by_source_type(cbm_store_t *s, int64_t source_id, const char *type,
                                         cbm_edge_t **out, int *count);
 
+/* Typed outbound edges from the source (first), then its same-project file siblings. */
+int cbm_store_find_edges_by_source_file_type(cbm_store_t *s, int64_t source_id, const char *type,
+                                             cbm_edge_t **out, int *count);
+
 /* Find edges by target + type. */
 int cbm_store_find_edges_by_target_type(cbm_store_t *s, int64_t target_id, const char *type,
                                         cbm_edge_t **out, int *count);
@@ -529,6 +555,16 @@ void cbm_store_search_free(cbm_search_output_t *out);
 
 /* ── Traversal ──────────────────────────────────────────────────── */
 
+/* These links carry a target rowid from another project's database. */
+bool cbm_store_edge_uses_foreign_id(const char *type);
+
+/* Breadth-first traversal from borrowed nodes in this store. Results own their
+ * strings and share a single limit across all roots. out->root stays empty. */
+int cbm_store_traverse(cbm_store_t *s, const cbm_node_t *roots, int root_count,
+                       const cbm_bfs_options_t *options, cbm_traverse_result_t *out);
+
+/* Single-root compatibility API. Also returns the root and induced edges.
+ * Unlike cbm_store_traverse, an empty type list defaults to CALLS. */
 int cbm_store_bfs(cbm_store_t *s, int64_t start_id, const char *direction, const char **edge_types,
                   int edge_type_count, int max_depth, int max_results, cbm_traverse_result_t *out);
 

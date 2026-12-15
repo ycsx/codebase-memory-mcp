@@ -31,7 +31,7 @@ static bool links_cancelled(const document_links_t *links) {
     return links->ctx->cancelled && atomic_load(links->ctx->cancelled);
 }
 
-static bool links_owned_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
+static bool links_owned_edge(const cbm_gbuf_edge_t *edge, const void *userdata) {
     (void)userdata;
     if (strcmp(edge->type, "REFERENCES") != 0 || !edge->properties_json) {
         return false;

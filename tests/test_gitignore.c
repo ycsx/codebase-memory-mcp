@@ -314,7 +314,21 @@ TEST(gi_doublestar_backtracking_terminates) {
 #endif
 }
 
+TEST(gi_unclosed_bracket_class) {
+    const char *patterns[] = {"[abc\n", "[a-z\n", "[!abc\n", "[^abc\n"};
+    const char *paths[] = {"a", "m", "z", "z"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(patterns[i]);
+        ASSERT_NOT_NULL(gi);
+        bool matched = cbm_gitignore_matches(gi, paths[i], false);
+        cbm_gitignore_free(gi);
+        ASSERT_FALSE(matched);
+    }
+    PASS();
+}
+
 SUITE(gitignore) {
+    RUN_TEST(gi_unclosed_bracket_class);
     RUN_TEST(gi_doublestar_backtracking_terminates);
     RUN_TEST(gi_empty_pattern);
     RUN_TEST(gi_exact_file);

@@ -1326,7 +1326,8 @@ static const char *annotation_route_method(const char *name) {
     }
     /* JAX-RS bare-verb annotations (@GET/@POST/...) — path comes from @Path. */
     if (strcmp(name, "GET") == 0 || strcmp(name, "POST") == 0 || strcmp(name, "PUT") == 0 ||
-        strcmp(name, "DELETE") == 0 || strcmp(name, "PATCH") == 0) {
+        strcmp(name, "DELETE") == 0 || strcmp(name, "PATCH") == 0 || strcmp(name, "HEAD") == 0 ||
+        strcmp(name, "OPTIONS") == 0) {
         return name;
     }
     return NULL;
@@ -1700,14 +1701,16 @@ static TSNode annotation_args_node(TSNode annotation) {
 }
 
 static bool try_routes_from_annotation(CBMArena *a, TSNode annotation, const char *source,
-                                       const char ***out_paths, const char **out_method) {
+                                       const char ***out_paths, const char **out_method,
+                                       const char ***jax_paths) {
     TSNode name_node = annotation_name_node(annotation);
     if (ts_node_is_null(name_node)) {
         return false;
     }
     char *name = cbm_node_text(a, name_node, source);
     const char *method = annotation_route_method(name);
-    if (!method) {
+    bool path_only = jax_paths && name && strcmp(name, "Path") == 0;
+    if (!path_only && (!method || *out_method)) {
         return false;
     }
 
@@ -1727,6 +1730,10 @@ static bool try_routes_from_annotation(CBMArena *a, TSNode annotation, const cha
     }
     memcpy(paths, found, (size_t)count * sizeof(*paths));
     paths[count] = NULL;
+    if (path_only) {
+        *jax_paths = paths;
+        return false;
+    }
     *out_paths = paths;
     *out_method = method;
     return true;
@@ -1740,67 +1747,43 @@ static bool try_routes_from_annotation(CBMArena *a, TSNode annotation, const cha
 static bool try_route_from_annotation(CBMArena *a, TSNode annotation, const char *source,
                                       const char **out_path, const char **out_method) {
     const char **paths = NULL;
-    if (!try_routes_from_annotation(a, annotation, source, &paths, out_method)) {
+    if (!try_routes_from_annotation(a, annotation, source, &paths, out_method, NULL)) {
         return false;
     }
     *out_path = paths[0];
     return true;
 }
 
-/* Scan the annotation nodes nested in a JVM/C# `modifiers`/`attribute_list`
- * wrapper (and direct children) for a route-mapping annotation. Java/Kotlin
- * Spring annotations (@GetMapping, @RequestMapping, ...) live here rather than
- * as prev-siblings, so the prev-sibling decorator walk never sees them. */
-static bool extract_route_from_annotations(CBMArena *a, TSNode func_node, const char *source,
-                                           const CBMLangSpec *spec, const char **out_path,
-                                           const char **out_method) {
-    TSNode modifiers = find_jvm_modifiers(func_node, spec->language);
-    if (!ts_node_is_null(modifiers)) {
-        uint32_t mc = ts_node_child_count(modifiers);
-        for (uint32_t mi = 0; mi < mc; mi++) {
-            TSNode mchild = ts_node_child(modifiers, mi);
-            if (cbm_kind_in_set(mchild, spec->decorator_node_types) &&
-                try_route_from_annotation(a, mchild, source, out_path, out_method)) {
-                return true;
-            }
-        }
-    }
-    /* Direct-child annotations (some grammars attach the annotation as a child
-     * of the method node rather than under `modifiers`). */
-    uint32_t cc = ts_node_child_count(func_node);
-    for (uint32_t ci = 0; ci < cc; ci++) {
-        TSNode child = ts_node_child(func_node, ci);
-        if (cbm_kind_in_set(child, spec->decorator_node_types) &&
-            try_route_from_annotation(a, child, source, out_path, out_method)) {
-            return true;
-        }
-    }
-    return false;
-}
-
+/* Spring keeps paths and the verb on one annotation. JAX-RS puts @Path
+ * beside the verb, in either order. Read both without losing Spring arrays.
+ * A lone @Path is a valid class prefix but never an endpoint by itself. */
 static bool extract_routes_from_annotations(CBMArena *a, TSNode node, const char *source,
                                             const CBMLangSpec *spec, const char ***out_paths,
-                                            const char **out_method) {
-    TSNode modifiers = find_jvm_modifiers(node, spec->language);
-    if (!ts_node_is_null(modifiers)) {
-        uint32_t mc = ts_node_child_count(modifiers);
-        for (uint32_t i = 0; i < mc; i++) {
-            TSNode child = ts_node_child(modifiers, i);
-            if (cbm_kind_in_set(child, spec->decorator_node_types) &&
-                try_routes_from_annotation(a, child, source, out_paths, out_method)) {
-                return true;
-            }
+                                            const char **out_method, bool class_level) {
+    const char **jax_paths = NULL;
+    bool jvm = spec->language == CBM_LANG_JAVA || spec->language == CBM_LANG_KOTLIN;
+    TSNode wrappers[] = {find_jvm_modifiers(node, spec->language), node};
+    for (size_t w = 0; w < sizeof(wrappers) / sizeof(wrappers[0]); w++) {
+        if (ts_node_is_null(wrappers[w])) {
+            continue;
         }
-    }
-    uint32_t cc = ts_node_child_count(node);
-    for (uint32_t i = 0; i < cc; i++) {
-        TSNode child = ts_node_child(node, i);
-        if (cbm_kind_in_set(child, spec->decorator_node_types) &&
-            try_routes_from_annotation(a, child, source, out_paths, out_method)) {
-            return true;
+        TSTreeCursor cursor = ts_tree_cursor_new(wrappers[w]);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            do {
+                TSNode child = ts_tree_cursor_current_node(&cursor);
+                if (cbm_kind_in_set(child, spec->decorator_node_types)) {
+                    try_routes_from_annotation(a, child, source, out_paths, out_method,
+                                               jvm && !jax_paths ? &jax_paths : NULL);
+                }
+            } while (ts_tree_cursor_goto_next_sibling(&cursor));
         }
+        ts_tree_cursor_delete(&cursor);
     }
-    return false;
+    if (jax_paths && (class_level || *out_method) &&
+        (!*out_paths || (!(*out_paths)[1] && strcmp((*out_paths)[0], "/") == 0))) {
+        *out_paths = jax_paths;
+    }
+    return *out_paths != NULL;
 }
 
 static TSNode annotation_arg_literal(TSNode arg) {
@@ -1891,17 +1874,16 @@ static bool retrofit_client_route(CBMArena *a, TSNode func_node, const char *sou
     return false;
 }
 /* Both the general definition walk and the class method walk see JVM methods. */
-static bool extract_client_route(CBMExtractCtx *ctx, TSNode method, const CBMLangSpec *spec,
-                                 CBMDefinition *def) {
+/* JVM members can also appear as file-level functions during the generic walk.
+ * Only the method walk knows the enclosing class prefix. */
+static bool jvm_member(CBMExtractCtx *ctx, TSNode method, const CBMLangSpec *spec) {
     if (ctx->language != CBM_LANG_JAVA && ctx->language != CBM_LANG_KOTLIN) {
         return false;
     }
     for (TSNode owner = ts_node_parent(method); !ts_node_is_null(owner);
          owner = ts_node_parent(owner)) {
         if (cbm_kind_in_set(owner, spec->class_node_types)) {
-            return is_jvm_interface(owner) &&
-                   retrofit_client_route(ctx->arena, method, ctx->source, spec,
-                                         &def->client_route_path, &def->route_method);
+            return true;
         }
     }
     return false;
@@ -1946,7 +1928,10 @@ static void extract_route_from_decorators(CBMArena *a, TSNode func_node, const c
 
     /* Spring/JAX-RS annotations live inside the method's `modifiers` child, not
      * as prev-siblings — scan there too. */
-    extract_route_from_annotations(a, func_node, source, spec, out_path, out_method);
+    const char **paths = NULL;
+    if (extract_routes_from_annotations(a, func_node, source, spec, &paths, out_method, false)) {
+        *out_path = paths[0];
+    }
 }
 
 static const char *route_with_leading_slash(CBMArena *a, const char *path) {
@@ -1979,7 +1964,7 @@ static const char **spring_class_route_prefixes(CBMArena *a, TSNode class_node, 
                                                 const CBMLangSpec *spec) {
     const char **prefixes = NULL;
     const char *method = NULL;
-    if (extract_routes_from_annotations(a, class_node, source, spec, &prefixes, &method)) {
+    if (extract_routes_from_annotations(a, class_node, source, spec, &prefixes, &method, true)) {
         return prefixes;
     }
     return NULL;
@@ -3521,11 +3506,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
 
     // Decorators + route extraction from decorator AST
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
-    if (extract_client_route(ctx, node, spec, &def)) {
-        /* The class method walk emits the route with its owning interface. */
-        def.client_route_path = NULL;
-        def.route_method = NULL;
-    } else {
+    if (!jvm_member(ctx, node, spec)) {
         extract_route_from_decorators(a, node, ctx->source, spec, &def.route_path,
                                       &def.route_method);
     }
@@ -4619,15 +4600,19 @@ static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
     }
 
     def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);
-    if (!extract_client_route(ctx, child, spec, &def)) {
+    bool jvm = ctx->language == CBM_LANG_JAVA || ctx->language == CBM_LANG_KOTLIN;
+    if (!jvm || !is_jvm_interface(class_node) ||
+        !retrofit_client_route(a, child, ctx->source, spec, &def.client_route_path,
+                               &def.route_method)) {
         extract_route_from_decorators(a, child, ctx->source, spec, &def.route_path,
                                       &def.route_method);
     }
-    if (def.route_path && (ctx->language == CBM_LANG_JAVA || ctx->language == CBM_LANG_KOTLIN)) {
+    if (def.route_path && jvm) {
         const char **method_paths = NULL;
         const char *single_method_path[PAIR_LEN] = {def.route_path, NULL};
         const char *method = NULL;
-        if (!extract_routes_from_annotations(a, child, ctx->source, spec, &method_paths, &method)) {
+        if (!extract_routes_from_annotations(a, child, ctx->source, spec, &method_paths, &method,
+                                             false)) {
             method_paths = single_method_path;
         }
         const char **prefixes = spring_class_route_prefixes(a, class_node, ctx->source, spec);

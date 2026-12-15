@@ -9815,6 +9815,22 @@ TEST(cli_sha256_file_matches_known_vector) {
  * ═══════════════════════════════════════════════════════════════════ */
 
 SUITE(cli) {
+    /* A temporary HOME alone does not isolate the installer. A developer
+     * may have pointed one of the clients at a real config outside HOME.
+     * Individual cases can still set their own overrides and test precedence. */
+    static const char *const override_names[] = {
+        "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CLINE_DATA_DIR",
+        "CODEX_HOME", "COPILOT_HOME", "CRUSH_GLOBAL_CONFIG", "HERMES_HOME", "KIRO_HOME",
+        "OPENCLAW_PROFILE", "OPENCLAW_WORKSPACE_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+        "VIBE_HOME",
+    };
+    enum { OVERRIDES = sizeof(override_names) / sizeof(override_names[0]) };
+    char *saved_overrides[OVERRIDES];
+    for (int i = 0; i < OVERRIDES; i++) {
+        saved_overrides[i] = save_test_env(override_names[i]);
+        cbm_unsetenv(override_names[i]);
+    }
+
     RUN_TEST(cli_sha256_file_matches_known_vector);
     /* Version (2 tests — selfupdate_test.go) */
     RUN_TEST(cli_compare_versions);
@@ -10115,4 +10131,8 @@ SUITE(cli) {
     RUN_TEST(cli_build_args_json_bad_positional_errors_issue680);
     RUN_TEST(cli_print_tool_help_issue680);
     RUN_TEST(cli_build_context_schema_declares_w3_inputs);
+
+    for (int i = 0; i < OVERRIDES; i++) {
+        restore_test_env(override_names[i], saved_overrides[i]);
+    }
 }

@@ -1,17 +1,15 @@
 /*
  * pipeline_incremental.c — Disk-based incremental re-indexing.
  *
- * Operates on the existing SQLite DB directly (not RAM-first graph buffer).
- * Compares file mtime+size against stored hashes to classify changed/unchanged.
- * Deletes changed files' nodes (edges cascade via ON DELETE CASCADE),
- * re-parses only changed files through passes into a temp graph buffer,
- * then merges new nodes/edges into the disk DB. Persists updated hashes.
+ * Classify changes by mtime and size, load the old graph, replace changed
+ * nodes in one batch and re-resolve affected files. Stage the new graph
+ * and its metadata before publishing with the SQLite backup API.
  *
  * Called from pipeline.c when a DB with stored hashes already exists.
  */
 #include "foundation/constants.h"
 
-enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24, INCR_WAL_BUF = 1040 };
+enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "pipeline/pipeline.h"
 #include "pipeline/artifact.h"
 #include <stdio.h>
@@ -58,26 +56,6 @@ static bool incremental_document_links_missing(cbm_store_t *store, const char *p
     }
     cbm_store_free_nodes(documents, count);
     return missing;
-}
-
-static bool incremental_is_markdown_ext(const char *ext) {
-    if (!ext || ext[0] != '.') {
-        return false;
-    }
-    if ((ext[1] == 'm' || ext[1] == 'M') && (ext[2] == 'd' || ext[2] == 'D') && ext[3] == '\0') {
-        return true;
-    }
-    static const char markdown[] = ".markdown";
-    for (size_t i = 0; markdown[i]; i++) {
-        char c = ext[i];
-        if (c >= 'A' && c <= 'Z') {
-            c = (char)(c + ('a' - 'A'));
-        }
-        if (c != markdown[i]) {
-            return false;
-        }
-    }
-    return ext[9] == '\0';
 }
 
 /* ── Constants ───────────────────────────────────────────────────── */
@@ -135,8 +113,16 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
     /* Build lookup: rel_path -> stored hash */
     CBMHashTable *ht =
         cbm_ht_create(stored_count > 0 ? (size_t)stored_count * PAIR_LEN : CBM_SZ_64);
+    if (!ht) {
+        free(changed);
+        return NULL;
+    }
     for (int i = 0; i < stored_count; i++) {
-        cbm_ht_set(ht, stored[i].rel_path, &stored[i]);
+        if (!cbm_ht_set_checked(ht, stored[i].rel_path, &stored[i])) {
+            cbm_ht_free(ht);
+            free(changed);
+            return NULL;
+        }
     }
 
     for (int i = 0; i < file_count; i++) {
@@ -169,8 +155,98 @@ static bool *classify_files(cbm_file_info_t *files, int file_count, cbm_file_has
     return changed;
 }
 
+static bool c_family(CBMLanguage lang) {
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_OBJC ||
+           lang == CBM_LANG_CUDA;
+}
+
+static void free_module_key(const char *key, void *value, void *ud) {
+    (void)value;
+    (void)ud;
+    free((void *)key);
+}
+
+static bool record_c_module(CBMHashTable **modules, const char *project, const char *path) {
+    if (!*modules) {
+        *modules = cbm_ht_create(CBM_SZ_64);
+        if (!*modules) {
+            return false;
+        }
+    }
+    char *qn = cbm_pipeline_fqn_module(project, path);
+    if (!qn) {
+        return false;
+    }
+    if (cbm_ht_has(*modules, qn)) {
+        free(qn);
+    } else if (!cbm_ht_set_checked(*modules, qn, qn)) {
+        free(qn);
+        return false;
+    }
+    return true;
+}
+
+/* foo.h and foo.c can contribute usages to the very same Module. Deleting
+ * either owner removes the shared node and its edges. Reparse discovered
+ * siblings as a unit, leaving excluded files and unrelated modules alone. */
+static int include_changed_c_modules(const char *project, const cbm_file_info_t *files, int count,
+                                     bool *changed, char **deleted, int deleted_count) {
+    CBMHashTable *modules = NULL;
+    int added = 0;
+    for (int i = 0; i < deleted_count; i++) {
+        if (c_family(cbm_language_for_filename(deleted[i])) &&
+            !record_c_module(&modules, project, deleted[i])) {
+            added = CBM_NOT_FOUND;
+            goto cleanup;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (changed[i] && c_family(files[i].language) &&
+            !record_c_module(&modules, project, files[i].rel_path)) {
+            added = CBM_NOT_FOUND;
+            goto cleanup;
+        }
+    }
+    if (!modules) {
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        if (changed[i] || !c_family(files[i].language)) {
+            continue;
+        }
+        char *qn = cbm_pipeline_fqn_module(project, files[i].rel_path);
+        if (!qn) {
+            added = CBM_NOT_FOUND;
+            break;
+        }
+        if (cbm_ht_has(modules, qn)) {
+            changed[i] = true;
+            added++;
+        }
+        free(qn);
+    }
+cleanup:
+    if (modules) {
+        cbm_ht_foreach(modules, free_module_key, NULL);
+        cbm_ht_free(modules);
+    }
+    return added;
+}
+
+/* Free a mode_skipped array allocated by find_deleted_files. */
+static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
+    if (!ms) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        free((void *)ms[i].rel_path);
+        free((void *)ms[i].sha256);
+    }
+    free(ms);
+}
+
 /* Classify stored files that are absent from current discovery. Returns the
- * count of truly-deleted files (output via out_deleted) and ALSO collects
+ * count of truly-deleted files (or -1 if classification failed) and collects
  * mode-skipped files into out_mode_skipped (caller frees both).
  *
  * A stored file is classified as:
@@ -227,8 +303,14 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
     }
 
     CBMHashTable *current = cbm_ht_create((size_t)file_count * PAIR_LEN);
+    if (!current) {
+        return CBM_NOT_FOUND;
+    }
     for (int i = 0; i < file_count; i++) {
-        cbm_ht_set(current, files[i].rel_path, &files[i]);
+        if (!cbm_ht_set_checked(current, files[i].rel_path, &files[i])) {
+            cbm_ht_free(current);
+            return CBM_NOT_FOUND;
+        }
     }
 
     int del_count = 0;
@@ -237,7 +319,7 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
     if (!deleted) {
         cbm_log_error("incremental.err", "msg", "find_deleted_files_oom");
         cbm_ht_free(current);
-        return 0;
+        return CBM_NOT_FOUND;
     }
 
     int ms_count = 0;
@@ -247,7 +329,7 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
         cbm_log_error("incremental.err", "msg", "find_deleted_files_oom_ms");
         free(deleted);
         cbm_ht_free(current);
-        return 0;
+        return CBM_NOT_FOUND;
     }
 
     for (int i = 0; i < stored_count; i++) {
@@ -286,22 +368,18 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
                 cbm_file_hash_t *tmp = realloc(mode_skipped, (size_t)ms_cap * sizeof(*tmp));
                 if (!tmp) {
                     cbm_log_error("incremental.err", "msg", "find_deleted_files_realloc_oom_ms");
-                    break;
+                    goto fail;
                 }
                 mode_skipped = tmp;
             }
             char *rp = strdup(stored[i].rel_path);
             char *sh = stored[i].sha256 ? strdup(stored[i].sha256) : NULL;
             if (!rp || (stored[i].sha256 && !sh)) {
-                /* OOM mid-record. Drop this entry rather than persist a
-                 * row with a NULL rel_path that would silently fail the
-                 * NOT NULL constraint in upsert and reintroduce the
-                 * orphaned-node bug. */
                 cbm_log_error("incremental.err", "msg", "find_deleted_files_strdup_oom", "rel_path",
                               stored[i].rel_path);
                 free(rp);
                 free(sh);
-                break;
+                goto fail;
             }
             mode_skipped[ms_count].project = NULL; /* unused by upsert API */
             mode_skipped[ms_count].rel_path = rp;
@@ -318,11 +396,15 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
             char **tmp = realloc(deleted, (size_t)del_cap * sizeof(char *));
             if (!tmp) {
                 cbm_log_error("incremental.err", "msg", "find_deleted_files_realloc_oom");
-                break;
+                goto fail;
             }
             deleted = tmp;
         }
-        deleted[del_count++] = strdup(stored[i].rel_path);
+        deleted[del_count] = strdup(stored[i].rel_path);
+        if (!deleted[del_count]) {
+            goto fail;
+        }
+        del_count++;
     }
 
     cbm_ht_free(current);
@@ -330,18 +412,15 @@ static int find_deleted_files(const char *repo_path, cbm_file_info_t *files, int
     *out_mode_skipped = mode_skipped;
     *out_mode_skipped_count = ms_count;
     return del_count;
-}
 
-/* Free a mode_skipped array allocated by find_deleted_files. */
-static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
-    if (!ms) {
-        return;
+fail:
+    cbm_ht_free(current);
+    for (int i = 0; i < del_count; i++) {
+        free(deleted[i]);
     }
-    for (int i = 0; i < count; i++) {
-        free((void *)ms[i].rel_path);
-        free((void *)ms[i].sha256);
-    }
-    free(ms);
+    free(deleted);
+    free_mode_skipped(mode_skipped, ms_count);
+    return CBM_NOT_FOUND;
 }
 
 /* ── Inbound cross-file edge preservation (incremental correctness) ──
@@ -382,6 +461,7 @@ typedef struct {
     cbm_saved_edge_t *items;
     int count;
     int cap;
+    bool failed;
 } cbm_edge_capture_t;
 
 /* Edge types that must NOT be re-linked from the pre-purge snapshot, because a
@@ -397,9 +477,8 @@ typedef struct {
  * Every other edge type IS safe to re-link, by one of two routes that both
  * match a full reindex: edges re-emitted by the per-file resolution passes that
  * run incrementally (CALLS, USAGE, DEFINES, DEFINES_METHOD, INHERITS,
- * IMPLEMENTS) are deduped on re-link, while structural containment edges
- * (CONTAINS_FILE, CONTAINS_FOLDER) — which the full-only structure pass does
- * NOT regenerate incrementally — are preserved precisely by this snapshot. */
+ * IMPLEMENTS) and structural edges regenerated for changed files are
+ * deduplicated on re-link. */
 static bool incr_edge_type_is_recomputed(const char *type) {
     return type && (strcmp(type, "SIMILAR_TO") == 0 || strcmp(type, "SEMANTICALLY_RELATED") == 0 ||
                     strcmp(type, "FILE_CHANGES_WITH") == 0 || strcmp(type, "DATA_FLOWS") == 0);
@@ -409,7 +488,7 @@ static bool incr_edge_type_is_recomputed(const char *type) {
  * changed files so they survive the purge and can be re-linked afterward. */
 static void incr_capture_inbound_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
     cbm_edge_capture_t *cap = (cbm_edge_capture_t *)userdata;
-    if (incr_edge_type_is_recomputed(edge->type)) {
+    if (cap->failed || incr_edge_type_is_recomputed(edge->type)) {
         return;
     }
     const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(cap->gbuf, edge->source_id);
@@ -430,7 +509,8 @@ static void incr_capture_inbound_edge(const cbm_gbuf_edge_t *edge, void *userdat
         cbm_saved_edge_t *tmp = realloc(cap->items, (size_t)ncap * sizeof(*tmp));
         if (!tmp) {
             cbm_log_warn("incremental.edge_snapshot_oom", "captured", itoa_buf(cap->count));
-            return; /* best-effort: stop capturing, keep what we have */
+            cap->failed = true;
+            return;
         }
         cap->items = tmp;
         cap->cap = ncap;
@@ -445,9 +525,57 @@ static void incr_capture_inbound_edge(const cbm_gbuf_edge_t *edge, void *userdat
         free(s->target_qn);
         free(s->type);
         free(s->props);
+        cap->failed = true;
         return;
     }
     cap->count++;
+}
+
+static bool is_stale_file_node(const cbm_gbuf_node_t *node, const void *paths) {
+    return node->file_path && cbm_ht_has(paths, node->file_path);
+}
+
+/* The inbound snapshot and the purge share a file set. Add removed files
+ * only after capturing, since their targets must not be re-linked. Fail
+ * before changing the graph if we could not record the complete snapshot. */
+static bool snapshot_and_purge(cbm_edge_capture_t *cap, cbm_file_info_t *changed, int changed_count,
+                               char **deleted, int deleted_count) {
+    struct timespec t;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    CBMHashTable *paths = cbm_ht_create((uint32_t)changed_count + (uint32_t)deleted_count);
+    if (!paths) {
+        return false;
+    }
+    for (int i = 0; i < changed_count; i++) {
+        if (!cbm_ht_set_checked(paths, changed[i].rel_path, &changed[i])) {
+            cbm_ht_free(paths);
+            return false;
+        }
+    }
+    if (changed_count) {
+        cap->changed_paths = paths;
+        cbm_gbuf_foreach_edge(cap->gbuf, incr_capture_inbound_edge, cap);
+        cap->changed_paths = NULL;
+        if (cap->failed) {
+            cbm_ht_free(paths);
+            return false;
+        }
+    }
+    cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(cap->count), "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    for (int i = 0; i < deleted_count; i++) {
+        if (!cbm_ht_set_checked(paths, deleted[i], deleted[i])) {
+            cbm_ht_free(paths);
+            return false;
+        }
+    }
+    int purged = cbm_gbuf_delete_nodes_if(cap->gbuf, is_stale_file_node, paths);
+    cbm_ht_free(paths);
+    cbm_log_info("incremental.purge", "nodes", itoa_buf(purged), "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+    return purged >= 0;
 }
 
 /* Re-link snapshotted inbound edges to the freshly re-created target nodes.
@@ -459,7 +587,9 @@ static int incr_restore_inbound_edges(cbm_gbuf_t *gbuf, cbm_edge_capture_t *cap)
         const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(gbuf, s->source_qn);
         const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(gbuf, s->target_qn);
         if (src && tgt) {
-            cbm_gbuf_insert_edge(gbuf, src->id, tgt->id, s->type, s->props);
+            if (cbm_gbuf_insert_edge(gbuf, src->id, tgt->id, s->type, s->props) <= 0) {
+                return CBM_NOT_FOUND;
+            }
             restored++;
         }
     }
@@ -581,7 +711,7 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
 }
 
 /* Run parallel or sequential extract+resolve for changed files. */
-static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci) {
+static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci) {
     struct timespec t;
 
     /* Per-file LSP always runs (every mode). Cross-file LSP stays disabled in
@@ -592,6 +722,13 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
     int worker_count = cbm_default_worker_count(true);
     bool use_parallel = (worker_count > SKIP_ONE && ci > MIN_FILES_FOR_PARALLEL_INCR);
 
+    /* As in full indexing, all sequential passes share one extraction per
+     * file. The signature pass needs the cached calls and definitions. */
+    CBMFileResult **cache = calloc((size_t)ci, sizeof(*cache));
+    if (!cache && ci > 0) {
+        return CBM_NOT_FOUND;
+    }
+    int rc = 0;
     if (use_parallel) {
         cbm_log_info("incremental.mode", "mode", "parallel", "workers", itoa_buf(worker_count),
                      "changed", itoa_buf(ci));
@@ -599,52 +736,66 @@ static void run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *change
         _Atomic int64_t shared_ids;
         atomic_init(&shared_ids, cbm_gbuf_next_id(ctx->gbuf));
 
-        CBMFileResult **cache = (CBMFileResult **)calloc(ci, sizeof(CBMFileResult *));
-        if (cache) {
-            cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-            cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
-            cbm_gbuf_set_next_id(ctx->gbuf, atomic_load(&shared_ids));
-            cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        rc = cbm_parallel_extract(ctx, changed_files, ci, cache, &shared_ids, worker_count);
+        cbm_gbuf_set_next_id(ctx->gbuf, atomic_load(&shared_ids));
+        cbm_log_info("pass.timing", "pass", "incr_extract", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
 
-            cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-            cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
-            cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        if (rc != 0) {
+            goto cleanup;
+        }
+        rc = cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
+        if (rc != 0) {
+            goto cleanup;
+        }
+        cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
 
-            /* Incremental skips cross-file LSP precondition build — it
-             * would need all_defs from the full project, not just the
-             * changed slice. Per-file LSP (run inside cbm_extract_file)
-             * still fires; cross-file resolution is deferred to the
-             * next full re-index. Pass NULL/0/NULL to make the fused
-             * step in resolve_worker a no-op. */
-            cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-            cbm_parallel_resolve(ctx, changed_files, ci, cache, &shared_ids, worker_count, NULL, 0,
-                                 NULL, NULL /* module_def_index */,
-                                 NULL /* cross_registries — incremental skips Tier 2 prebuild */);
-            cbm_gbuf_set_next_id(ctx->gbuf, atomic_load(&shared_ids));
-            cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
-                         itoa_buf((int)elapsed_ms(t)));
+        /* Incremental skips cross-file LSP precondition build — it
+         * would need all_defs from the full project, not just the
+         * changed slice. Per-file LSP (run inside cbm_extract_file)
+         * still fires; cross-file resolution is deferred to the
+         * next full re-index. Pass NULL/0/NULL to make the fused
+         * step in resolve_worker a no-op. */
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        rc = cbm_parallel_resolve(ctx, changed_files, ci, cache, &shared_ids, worker_count, NULL, 0,
+                                  NULL, NULL /* module_def_index */,
+                                  NULL /* cross_registries — incremental skips Tier 2 prebuild */);
+        cbm_gbuf_set_next_id(ctx->gbuf, atomic_load(&shared_ids));
+        cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
 
-            for (int j = 0; j < ci; j++) {
-                if (cache[j]) {
-                    cbm_free_result(cache[j]);
-                }
-            }
-            free(cache);
+        if (rc == 0) {
+            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci, cache);
         }
     } else {
         cbm_log_info("incremental.mode", "mode", "sequential", "changed", itoa_buf(ci));
         cbm_pipeline_set_pkgmap(cbm_pkgmap_build_from_repo(ctx->repo_path, changed_files, ci,
                                                            ctx->project_name, ctx->excluded_dirs,
                                                            ctx->excluded_count));
-        cbm_pipeline_pass_definitions(ctx, changed_files, ci);
-        cbm_pipeline_pass_calls(ctx, changed_files, ci);
-        cbm_pipeline_pass_usages(ctx, changed_files, ci);
-        cbm_pipeline_pass_semantic(ctx, changed_files, ci);
+        ctx->result_cache = cache;
+        if (cbm_pipeline_pass_definitions(ctx, changed_files, ci) != 0 ||
+            cbm_pipeline_pass_calls(ctx, changed_files, ci) != 0 ||
+            cbm_pipeline_pass_usages(ctx, changed_files, ci) != 0 ||
+            cbm_pipeline_pass_semantic(ctx, changed_files, ci) != 0) {
+            rc = CBM_NOT_FOUND;
+        }
+        ctx->result_cache = NULL;
+    }
+cleanup:
+    if (cache) {
+        for (int j = 0; j < ci; j++) {
+            if (cache[j]) {
+                cbm_free_result(cache[j]);
+            }
+        }
+        free(cache);
     }
     cbm_pkgmap_free(cbm_pipeline_get_pkgmap());
     cbm_pipeline_set_pkgmap(NULL);
+    return rc;
 }
 
 /* Run post-extraction passes (tests, decorator tags, configlink). */
@@ -666,45 +817,50 @@ static void run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_fil
     cbm_pipeline_pass_configlink(ctx);
     cbm_log_info("pass.timing", "pass", "incr_configlink", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
+}
 
+/* Similarity is a corpus-wide snapshot. The current CALLS graph must include
+ * inbound edges from untouched files before computing the semantic vectors. */
+static int rebuild_similarity(cbm_pipeline_ctx_t *ctx) {
+    struct timespec t;
     /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes */
     if (ctx->mode <= CBM_MODE_MODERATE) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_pipeline_pass_similarity(ctx);
+        cbm_gbuf_delete_edge_types(ctx->gbuf, "SIMILAR_TO", "SEMANTICALLY_RELATED");
+        if (cbm_pipeline_pass_similarity(ctx) != 0) {
+            return CBM_NOT_FOUND;
+        }
         cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
 
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_pipeline_pass_semantic_edges(ctx);
+        if (cbm_pipeline_pass_semantic_edges(ctx) != 0) {
+            return CBM_NOT_FOUND;
+        }
         cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
     }
+    return 0;
 }
-/* Delete old DB and dump merged graph + hashes to disk.
- * Mode-skipped hash rows are preserved across the rebuild so subsequent
- * reindexes can correctly distinguish "never indexed" from "indexed but
- * not visited this pass". */
-static void dump_and_persist(cbm_gbuf_t *gbuf, const char *db_path, const char *project,
-                             cbm_file_info_t *files, int file_count,
-                             const cbm_file_hash_t *mode_skipped, int mode_skipped_count,
-                             const char *repo_path, const cbm_coverage_row_t *cov, int cov_count,
-                             const cbm_coverage_meta_t *meta_template) {
+
+static int dump_and_persist(cbm_gbuf_t *gbuf, const char *db_path, const char *project,
+                            cbm_file_info_t *files, int file_count,
+                            const cbm_file_hash_t *mode_skipped, int mode_skipped_count,
+                            const char *repo_path, const cbm_coverage_row_t *cov, int cov_count,
+                            const cbm_coverage_meta_t *meta_template) {
     struct timespec t;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
 
-    cbm_unlink(db_path);
-    char wal[INCR_WAL_BUF];
-    char shm[INCR_WAL_BUF];
-    snprintf(wal, sizeof(wal), "%s-wal", db_path);
-    snprintf(shm, sizeof(shm), "%s-shm", db_path);
-    cbm_unlink(wal);
-    cbm_unlink(shm);
-
-    int dump_rc = cbm_gbuf_dump_to_sqlite(gbuf, db_path);
+    char *stage = cbm_pipeline_create_stage(db_path);
+    if (!stage) {
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    int dump_rc = cbm_gbuf_dump_to_sqlite(gbuf, stage);
     cbm_log_info("incremental.dump", "rc", itoa_buf(dump_rc), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 
-    cbm_store_t *hash_store = cbm_store_open_path(db_path);
+    int result = CBM_PIPELINE_ABORT_PRESERVE_DB;
+    cbm_store_t *hash_store = dump_rc == 0 ? cbm_store_open_path(stage) : NULL;
     if (hash_store) {
         bool hash_records_complete = persist_hashes(hash_store, project, files, file_count,
                                                     mode_skipped, mode_skipped_count);
@@ -717,35 +873,33 @@ static void dump_and_persist(cbm_gbuf_t *gbuf, const char *db_path, const char *
         cbm_coverage_meta_t meta = meta_template ? *meta_template : (cbm_coverage_meta_t){0};
         meta.generation = have_project_info ? project_info.indexed_at : NULL;
         meta.hash_records_complete = hash_records_complete;
-        if (cbm_store_coverage_replace_ex(hash_store, project, cov, cov_count, &meta) !=
-            CBM_STORE_OK) {
+        bool metadata_ok =
+            have_project_info && cbm_store_coverage_replace_ex(hash_store, project, cov, cov_count,
+                                                               &meta) == CBM_STORE_OK;
+        if (!metadata_ok) {
             cbm_log_error("incremental.err", "msg", "persist_coverage", "project", project);
         }
         if (have_project_info) {
             cbm_project_free_fields(&project_info);
         }
 
-        /* FTS5 rebuild after incremental dump.  The btree dump path bypasses
-         * any triggers that could have kept nodes_fts synchronized, so we
-         * rebuild from the nodes table here.  See the full-dump path in
-         * pipeline.c for the matching logic. */
-        cbm_store_exec(hash_store, "INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all');");
-        if (cbm_store_exec(hash_store,
-                           "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path) "
-                           "SELECT id, cbm_camel_split(name), qualified_name, label, file_path "
-                           "FROM nodes;") != CBM_STORE_OK) {
-            cbm_store_exec(hash_store,
-                           "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path) "
-                           "SELECT id, name, qualified_name, label, file_path FROM nodes;");
+        if (metadata_ok && cbm_pipeline_backfill_fts(hash_store) == CBM_STORE_OK &&
+            cbm_pipeline_publish_stage(db_path, hash_store, project) == CBM_STORE_OK) {
+            result = 0;
         }
-
         cbm_store_close(hash_store);
+    }
+    cbm_pipeline_discard_stage(stage);
+    if (result != 0) {
+        cbm_log_error("incremental.err", "msg", "publish_failed", "project", project);
+        return result;
     }
 
     /* Auto-update artifact if one already exists (persistence was enabled previously) */
     if (repo_path && cbm_artifact_exists(repo_path)) {
         cbm_artifact_export(db_path, repo_path, project, CBM_ARTIFACT_FAST);
     }
+    return 0;
 }
 
 /* ── Incremental pipeline entry point ────────────────────────────── */
@@ -761,19 +915,27 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_store_t *store = cbm_store_open_path(db_path);
     if (!store) {
         cbm_log_error("incremental.err", "msg", "open_db_failed", "path", db_path);
-        return CBM_NOT_FOUND;
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 
     /* Load stored file hashes */
     cbm_file_hash_t *stored = NULL;
     int stored_count = 0;
-    cbm_store_get_file_hashes(store, project, &stored, &stored_count);
+    if (cbm_store_get_file_hashes(store, project, &stored, &stored_count) != CBM_STORE_OK) {
+        cbm_store_close(store);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
 
     /* Classify files */
     int n_changed = 0;
     int n_unchanged = 0;
     bool *is_changed =
         classify_files(files, file_count, stored, stored_count, &n_changed, &n_unchanged);
+    if (!is_changed && file_count > 0) {
+        cbm_store_free_file_hashes(stored, stored_count);
+        cbm_store_close(store);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
 
     /* Classify stored files absent from current discovery: truly-deleted
      * (purge) vs mode-skipped (preserve nodes AND hash rows). */
@@ -783,6 +945,30 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     int deleted_count =
         find_deleted_files(cbm_pipeline_repo_path(p), files, file_count, stored, stored_count,
                            &deleted, &mode_skipped, &mode_skipped_count);
+
+    if (deleted_count < 0) {
+        free(is_changed);
+        cbm_store_free_file_hashes(stored, stored_count);
+        cbm_store_close(store);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    if ((n_changed || deleted_count) && n_unchanged) {
+        int extra = include_changed_c_modules(project, files, file_count, is_changed, deleted,
+                                              deleted_count);
+        if (extra < 0) {
+            free(is_changed);
+            for (int i = 0; i < deleted_count; i++) {
+                free(deleted[i]);
+            }
+            free(deleted);
+            free_mode_skipped(mode_skipped, mode_skipped_count);
+            cbm_store_free_file_hashes(stored, stored_count);
+            cbm_store_close(store);
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        n_changed += extra;
+        n_unchanged -= extra;
+    }
 
     cbm_log_info("incremental.classify", "changed", itoa_buf(n_changed), "unchanged",
                  itoa_buf(n_unchanged), "deleted", itoa_buf(deleted_count), "mode_skipped",
@@ -809,8 +995,15 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
      * still open) so entries for files NOT re-extracted this run survive. */
     cbm_coverage_row_t *old_cov = NULL;
     int old_cov_count = 0;
-    if (cbm_store_coverage_get(store, project, &old_cov, &old_cov_count) != CBM_STORE_OK) {
-        cbm_log_error("incremental.err", "msg", "coverage_read_failed", "project", project);
+    cbm_file_info_t *changed_files =
+        (n_changed > 0) ? malloc((size_t)n_changed * sizeof(cbm_file_info_t)) : NULL;
+    if ((n_changed > 0 && !changed_files) ||
+        cbm_store_coverage_get(store, project, &old_cov, &old_cov_count) != CBM_STORE_OK) {
+        cbm_log_error("incremental.err", "msg",
+                      n_changed > 0 && !changed_files ? "changed_files_alloc_failed"
+                                                      : "coverage_read_failed",
+                      "project", project);
+        free(changed_files);
         cbm_store_free_coverage(old_cov, old_cov_count);
         free(is_changed);
         for (int i = 0; i < deleted_count; i++) {
@@ -823,8 +1016,6 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     }
 
     /* Build list of changed files */
-    cbm_file_info_t *changed_files =
-        (n_changed > 0) ? malloc((size_t)n_changed * sizeof(cbm_file_info_t)) : NULL;
     int ci = 0;
     for (int i = 0; i < file_count; i++) {
         if (is_changed[i]) {
@@ -857,44 +1048,39 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         free_mode_skipped(mode_skipped, mode_skipped_count);
         cbm_store_free_coverage(old_cov, old_cov_count);
         cbm_store_close(store);
-        return CBM_NOT_FOUND;
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 
     cbm_store_close(store);
 
-    /* Snapshot inbound cross-file edges into changed files BEFORE purging, so
-     * the cascade delete doesn't permanently drop edges whose source lives in
-     * an unchanged (never-re-parsed) file. Re-linked after re-resolution. */
-    cbm_edge_capture_t edge_cap = {0};
-    edge_cap.gbuf = existing;
-    {
-        CBMHashTable *changed_paths = cbm_ht_create(ci > 0 ? (size_t)ci * PAIR_LEN : CBM_SZ_64);
-        for (int i = 0; i < ci; i++) {
-            cbm_ht_set(changed_paths, changed_files[i].rel_path, &changed_files[i]);
-        }
-        edge_cap.changed_paths = changed_paths;
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-        cbm_gbuf_foreach_edge(existing, incr_capture_inbound_edge, &edge_cap);
-        edge_cap.changed_paths = NULL;
-        cbm_ht_free(changed_paths); /* keys borrowed from changed_files; not freed here */
-    }
-    cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(edge_cap.count), "elapsed_ms",
-                 itoa_buf((int)elapsed_ms(t)));
-
-    /* Step 2: Purge stale nodes */
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    for (int i = 0; i < ci; i++) {
-        cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
-    }
+    /* Step 2: save inbound edges and remove all stale nodes in one pass. */
+    cbm_edge_capture_t edge_cap = {.gbuf = existing};
+    bool purged = snapshot_and_purge(&edge_cap, changed_files, ci, deleted, deleted_count);
     for (int i = 0; i < deleted_count; i++) {
-        cbm_gbuf_delete_by_file(existing, deleted[i]);
         free(deleted[i]);
     }
     free(deleted);
-    cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    if (!purged || cbm_pipeline_pass_structure(p, existing, changed_files, ci) != 0) {
+        cbm_log_error("incremental.err", "msg",
+                      purged ? "structure_failed" : "incomplete_edge_snapshot");
+        incr_free_edge_capture(&edge_cap);
+        cbm_gbuf_free(existing);
+        free(changed_files);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_store_free_coverage(old_cov, old_cov_count);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
 
     /* Step 3-5: Registry + extract + resolve */
     cbm_registry_t *registry = cbm_registry_new();
+    if (!registry) {
+        incr_free_edge_capture(&edge_cap);
+        cbm_gbuf_free(existing);
+        free(changed_files);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_store_free_coverage(old_cov, old_cov_count);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     cbm_gbuf_foreach_node(existing, registry_visitor, registry);
     cbm_log_info("incremental.registry_seed", "symbols", itoa_buf(cbm_registry_size(registry)),
@@ -924,36 +1110,24 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         .excluded_count = excluded_count,
     };
 
-    for (int i = 0; i < ci; i++) {
-        char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
-        if (file_qn) {
-            const char *slash = strrchr(changed_files[i].rel_path, '/');
-            const char *basename = slash ? slash + 1 : changed_files[i].rel_path;
-            cbm_gbuf_upsert_node(existing, "File", basename, file_qn, changed_files[i].rel_path, 0,
-                                 0, "{}");
-            const char *ext = strrchr(changed_files[i].rel_path, '.');
-            bool is_markdown = incremental_is_markdown_ext(ext);
-            if (is_markdown) {
-                char *doc_qn =
-                    cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__document__");
-                if (doc_qn) {
-                    int64_t doc_id = cbm_gbuf_upsert_node(existing, "Document", basename, doc_qn,
-                                                          changed_files[i].rel_path, 1, 0,
-                                                          "{\"format\":\"markdown\"}");
-                    const cbm_gbuf_node_t *fnode = cbm_gbuf_find_by_qn(existing, file_qn);
-                    if (fnode && doc_id > 0) {
-                        cbm_gbuf_insert_edge(existing, fnode->id, doc_id, "HAS_DOCUMENT", "{}");
-                    }
-                    free(doc_qn);
-                }
-            }
-            free(file_qn);
-        }
-    }
+    bool complete =
+        run_extract_resolve(&ctx, changed_files, ci) == 0 && !atomic_load(ctx.cancelled);
+    if (complete) {
+        cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
+        run_postpasses(&ctx, changed_files, ci, project);
 
-    run_extract_resolve(&ctx, changed_files, ci);
-    cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
-    run_postpasses(&ctx, changed_files, ci, project);
+        /* Restore cross-file calls only after their targets have been rebuilt. */
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        int relinked = incr_restore_inbound_edges(existing, &edge_cap);
+        cbm_log_info("incremental.edge_relink", "relinked", itoa_buf(relinked), "captured",
+                     itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+        complete = relinked >= 0 && rebuild_similarity(&ctx) == 0;
+    }
+    incr_free_edge_capture(&edge_cap);
+    if (complete) {
+        /* Changed callees can affect retained callers at any distance. */
+        cbm_pipeline_pass_complexity(&ctx);
+    }
 
     /* Free ObjectScript tables built by pass_calls during run_extract_resolve. */
     if (ctx.return_type_table) {
@@ -966,6 +1140,17 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     if (ctx.macro_table) {
         free((void *)ctx.macro_table);
         ctx.macro_table = NULL;
+    }
+
+    if (!complete || atomic_load(ctx.cancelled)) {
+        cbm_log_error("incremental.err", "msg", "incomplete_resolution");
+        free(changed_files);
+        cbm_registry_free(registry);
+        cbm_path_alias_collection_free(path_aliases);
+        cbm_store_free_coverage(old_cov, old_cov_count);
+        free_mode_skipped(mode_skipped, mode_skipped_count);
+        cbm_gbuf_free(existing);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 
     /* Coverage rows (#963): merge = previous FAILURE rows for files NOT
@@ -1031,16 +1216,6 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_registry_free(registry);
     cbm_path_alias_collection_free(path_aliases);
 
-    /* Re-link inbound cross-file edges that the purge orphaned. Runs after
-     * re-resolution AND post-passes so the freshly re-created target nodes
-     * exist and nothing downstream clobbers the restored edges; insert_edge
-     * dedups, so any edge the resolver already recreated is a no-op. */
-    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    int relinked = incr_restore_inbound_edges(existing, &edge_cap);
-    cbm_log_info("incremental.edge_relink", "relinked", itoa_buf(relinked), "captured",
-                 itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-    incr_free_edge_capture(&edge_cap);
-
     /* Rebuild after restoring inbound edges so old document evidence cannot
      * overwrite current references when only the code target changed. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1074,14 +1249,18 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         .ignored_files_total = run_ignored_total,
         .coverage_version = 1,
     };
-    dump_and_persist(existing, db_path, project, files, file_count, mode_skipped,
-                     mode_skipped_count, cbm_pipeline_repo_path(p), cov, cov_n, &coverage_meta);
+    int result = atomic_load(ctx.cancelled)
+                     ? CBM_PIPELINE_ABORT_PRESERVE_DB
+                     : dump_and_persist(existing, db_path, project, files, file_count, mode_skipped,
+                                        mode_skipped_count, cbm_pipeline_repo_path(p), cov, cov_n,
+                                        &coverage_meta);
     cbm_store_project_metadata_clear(&generation);
     free(cov);
     cbm_store_free_coverage(old_cov, old_cov_count);
     free_mode_skipped(mode_skipped, mode_skipped_count);
     cbm_gbuf_free(existing);
 
-    cbm_log_info("incremental.done", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
-    return 0;
+    cbm_log_info("incremental.done", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)), "rc",
+                 itoa_buf(result));
+    return result;
 }

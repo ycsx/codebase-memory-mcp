@@ -2314,6 +2314,30 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
 
+        if (lang == CBM_LANG_GO) {
+            cbm_go_http_binding_t go = cbm_pipeline_go_http_binding(&result->imports, call);
+            if (go.method && !lsp_target) {
+                CBMCall client = *call;
+                client.http_method = go.method;
+                cbm_resolution_t svc_res = {.qualified_name = call->callee_name,
+                                            .confidence = PP_HALF_CONF,
+                                            .strategy = "import_binding"};
+                emit_http_async_service_edge(ws->local_edge_buf, source_node, &client, &svc_res,
+                                             CBM_SVC_HTTP, client.first_string_arg);
+                ws->calls_resolved++;
+                continue;
+            }
+            if (go.shadowed) {
+                const cbm_gbuf_node_t *target =
+                    res.qualified_name ? cbm_gbuf_find_by_qn(rc->main_gbuf, res.qualified_name)
+                                       : NULL;
+                if (target && target->id != source_node->id) {
+                    emit_normal_calls_edge(ws->local_edge_buf, source_node, target, call, &res);
+                    ws->calls_resolved++;
+                }
+                continue;
+            }
+        }
         if (lang == CBM_LANG_JAVA) {
             int64_t external_id = cbm_pipeline_upsert_java_external_call(
                 rc->main_gbuf, ws->local_edge_buf, call->callee_name, imp_keys, imp_vals,
@@ -2359,7 +2383,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         bool is_tsjs =
             lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
         bool tsjs_drop_plain_call =
-            cbm_tsjs_suppress_weak_method_match(is_tsjs, call->is_method, res.strategy);
+            cbm_tsjs_suppress_weak_method_match(is_tsjs, call->is_method, res.strategy) ||
+            cbm_tsjs_suppress_weak_local_call(call->callee_is_locally_bound, res.strategy);
 
         /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the
          * service signal lives in the callee_name. The registry can mis-resolve
@@ -2556,27 +2581,6 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
     }
 }
 
-/* Resolve base_classes → INHERITS edges for one definition. */
-static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
-                                 const CBMDefinition *def, const cbm_gbuf_node_t *node,
-                                 const char *mq, const char **ik, const char **iv, int ic) {
-    if (!def->base_classes) {
-        return;
-    }
-    for (int b = 0; def->base_classes[b]; b++) {
-        const char *bqn = resolve_as_class(rc->registry, def->base_classes[b], mq, ik, iv, ic);
-        if (!bqn) {
-            continue;
-        }
-        const cbm_gbuf_node_t *bn = cbm_gbuf_find_by_qn(rc->main_gbuf, bqn);
-        if (bn && node->id != bn->id) {
-            cbm_gbuf_insert_edge(ws->local_edge_buf, node->id, bn->id,
-                                 cbm_semantic_base_edge_type(bn), "{}");
-            ws->semantic_resolved++;
-        }
-    }
-}
-
 /* Resolve decorators → DECORATES edges for one definition. */
 static void resolve_def_decorators(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                    const CBMDefinition *def, const cbm_gbuf_node_t *node,
@@ -2642,7 +2646,16 @@ static void resolve_def_decorators(resolve_ctx_t *rc, resolve_worker_state_t *ws
 /* Resolve INHERITS + DECORATES + IMPLEMENTS for one file. */
 static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                   CBMFileResult *result, const char *module_qn,
-                                  const char **imp_keys, const char **imp_vals, int imp_count) {
+                                  const char **imp_keys, const char **imp_vals, int imp_count,
+                                  CBMLanguage lang) {
+    const cbm_base_scope_t scope = {.registry = rc->registry,
+                                    .gbuf = rc->main_gbuf,
+                                    .project = rc->project_name,
+                                    .java_imports = lang == CBM_LANG_JAVA ? &result->imports : NULL,
+                                    .module_qn = module_qn,
+                                    .imp_keys = imp_keys,
+                                    .imp_vals = imp_vals,
+                                    .imp_count = imp_count};
     for (int d = 0; d < result->defs.count; d++) {
         CBMDefinition *def = &result->defs.items[d];
         if (!def->qualified_name) {
@@ -2652,7 +2665,7 @@ static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         if (!node) {
             continue;
         }
-        resolve_def_inherits(rc, ws, def, node, module_qn, imp_keys, imp_vals, imp_count);
+        ws->semantic_resolved += cbm_semantic_base_edges(&scope, ws->local_edge_buf, def, node);
         resolve_def_decorators(rc, ws, def, node, module_qn, imp_keys, imp_vals, imp_count);
     }
     for (int t = 0; t < result->impl_traits.count; t++) {
@@ -2937,7 +2950,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
 
         /* ── INHERITS + DECORATES + IMPLEMENTS ──────────────────── */
         _ph_t0 = extract_now_ns();
-        resolve_file_semantic(rc, ws, result, module_qn, imp_keys, imp_vals, imp_count);
+        resolve_file_semantic(rc, ws, result, module_qn, imp_keys, imp_vals, imp_count, lang);
         atomic_fetch_add_explicit(&rc->time_ns_semantic, extract_now_ns() - _ph_t0,
                                   memory_order_relaxed);
 

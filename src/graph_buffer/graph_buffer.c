@@ -41,12 +41,6 @@ enum {
 #include <string.h> // strdup
 #include <time.h>
 
-static inline void *intptr_to_ptr(intptr_t v) {
-    void *p;
-    memcpy(&p, &v, sizeof(p));
-    return p;
-}
-
 /* ── Internal types ──────────────────────────────────────────────── */
 
 /* Edge key for dedup hash table — composite key as string "srcID:tgtID:type",
@@ -239,7 +233,7 @@ static void free_edge_array(const char *key, void *value, void *ud) {
     free((void *)key);
 }
 
-/* Free keys only (for edge_by_key, deleted_set) */
+/* Free keys only (edge_by_key and the intern pool). */
 static void free_key_only(const char *key, void *value, void *ud) {
     (void)value;
     (void)ud;
@@ -268,19 +262,6 @@ static int64_t alloc_next_id(cbm_gbuf_t *gb) {
     return gb->next_id++;
 }
 
-/* Swap-remove an edge from a pointer array by ID. */
-static void remove_edge_from_ptr_array(edge_ptr_array_t *arr, int64_t edge_id) {
-    if (!arr) {
-        return;
-    }
-    for (int j = 0; j < arr->count; j++) {
-        if (arr->items[j]->id == edge_id) {
-            arr->items[j] = arr->items[--arr->count];
-            return;
-        }
-    }
-}
-
 /* Swap-remove a node from a node_ptr_array by ID. */
 static void remove_node_from_ptr_array(node_ptr_array_t *arr, int64_t node_id) {
     if (!arr) {
@@ -294,43 +275,33 @@ static void remove_node_from_ptr_array(node_ptr_array_t *arr, int64_t node_id) {
     }
 }
 
-/* Remove an edge from all indexes (dedup + source_type + target_type + type). */
-static void unindex_edge(cbm_gbuf_t *gb, const cbm_gbuf_edge_t *e) {
-    char key[EDGE_KEY_BUF];
-
-    make_edge_key(key, sizeof(key), e->source_id, e->target_id, e->type, e->properties_json);
-    const char *ekey = cbm_ht_get_key(gb->edge_by_key, key);
-    cbm_ht_delete(gb->edge_by_key, key);
-    free((void *)ekey);
-
-    make_src_type_key(key, sizeof(key), e->source_id, e->type);
-    remove_edge_from_ptr_array(cbm_ht_get(gb->edges_by_source_type, key), e->id);
-
-    make_src_type_key(key, sizeof(key), e->target_id, e->type);
-    remove_edge_from_ptr_array(cbm_ht_get(gb->edges_by_target_type, key), e->id);
-
-    remove_edge_from_ptr_array(cbm_ht_get(gb->edges_by_type, e->type), e->id);
-}
-
-/* Cascade-delete all edges touching nodes in deleted_set. */
-static void cascade_delete_edges(cbm_gbuf_t *gb, CBMHashTable *deleted_set) {
-    int write_idx = 0;
-    for (int i = 0; i < gb->edges.count; i++) {
-        cbm_gbuf_edge_t *e = gb->edges.items[i];
-        char src_id[CBM_SZ_32];
-        char tgt_id[CBM_SZ_32];
-        make_id_key(src_id, sizeof(src_id), e->source_id);
-        make_id_key(tgt_id, sizeof(tgt_id), e->target_id);
-
-        if (cbm_ht_get(deleted_set, src_id) || cbm_ht_get(deleted_set, tgt_id)) {
-            unindex_edge(gb, e);
-            free_edge_strings(e);
-            free(e);
-        } else {
-            gb->edges.items[write_idx++] = gb->edges.items[i];
+/* Batch deletion marks entries first, then compacts each secondary array
+ * once. No per-edge search through a potentially huge type bucket, and no
+ * allocations or dangling pointers while rebuilding the lookup indexes. */
+static void compact_node_index(const char *key, void *value, void *ud) {
+    (void)key;
+    (void)ud;
+    node_ptr_array_t *arr = value;
+    int kept = 0;
+    for (int i = 0; i < arr->count; i++) {
+        if (arr->items[i]->qualified_name) {
+            arr->items[kept++] = arr->items[i];
         }
     }
-    gb->edges.count = write_idx;
+    arr->count = kept;
+}
+
+static void compact_edge_index(const char *key, void *value, void *ud) {
+    (void)key;
+    (void)ud;
+    edge_ptr_array_t *arr = value;
+    int kept = 0;
+    for (int i = 0; i < arr->count; i++) {
+        if (arr->items[i]->type) {
+            arr->items[kept++] = arr->items[i];
+        }
+    }
+    arr->count = kept;
 }
 
 /* Register a node in primary (QN, ID) and secondary (label, name) indexes. */
@@ -384,24 +355,6 @@ static void register_edge_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_edge_t *edge) {
     index_edge_by_key(gb->edges_by_target_type, key, edge);
 
     index_edge_by_key(gb->edges_by_type, edge->type, edge);
-}
-
-/* Rebuild edge secondary indexes from scratch (after bulk deletion). */
-static void rebuild_edge_secondary_indexes(cbm_gbuf_t *gb) {
-    cbm_ht_foreach(gb->edges_by_source_type, free_edge_array, NULL);
-    cbm_ht_free(gb->edges_by_source_type);
-    cbm_ht_foreach(gb->edges_by_target_type, free_edge_array, NULL);
-    cbm_ht_free(gb->edges_by_target_type);
-    cbm_ht_foreach(gb->edges_by_type, free_edge_array, NULL);
-    cbm_ht_free(gb->edges_by_type);
-
-    gb->edges_by_source_type = cbm_ht_create(CBM_SZ_256);
-    gb->edges_by_target_type = cbm_ht_create(CBM_SZ_256);
-    gb->edges_by_type = cbm_ht_create(CBM_SZ_32);
-
-    for (int i = 0; i < gb->edges.count; i++) {
-        register_edge_in_indexes(gb, gb->edges.items[i]);
-    }
 }
 
 /* Release all lookup hash tables (used by dump after building arrays). */
@@ -671,8 +624,8 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
          * Function-node count 4998 vs 5015 across two runs) and every
          * order-sensitive consumer downstream inherited it. Pick the
          * survivor by a canonical CONTENT rule instead, a pure function of
-         * the two candidates: smallest file_path, then LARGEST start_line,
-         * then largest name/label (a mixed-direction composite is still a
+         * the two candidates: smallest file_path, non-macro before macro,
+         * then largest start_line/name/label (a mixed-direction composite is a
          * total order, so the pick is commutative and scheduling-free).
          * Line-descending within a file keeps the classic upsert contract —
          * a later definition in the same file (macro redefinition, refresh
@@ -682,7 +635,15 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
          * Kind-disambiguated QNs (the real cure) remain a follow-up. */
         int c = strcmp(file_path ? file_path : "", existing->file_path ? existing->file_path : "");
         if (c == 0) {
-            c = existing->start_line - start_line;
+            /* A platform header can declare a function and #define the same
+             * name on the other platform. Keep the declaration so the next
+             * incremental registry can still resolve calls to that name. */
+            bool incoming_macro = label && strcmp(label, "Macro") == 0;
+            bool existing_macro = existing->label && strcmp(existing->label, "Macro") == 0;
+            c = (int)incoming_macro - (int)existing_macro;
+        }
+        if (c == 0) {
+            c = (existing->start_line > start_line) - (existing->start_line < start_line);
         }
         if (c == 0) {
             c = strcmp(existing->name ? existing->name : "", name ? name : "");
@@ -813,102 +774,72 @@ int cbm_gbuf_node_count(const cbm_gbuf_t *gb) {
     return gb ? (int)cbm_ht_count(gb->node_by_qn) : 0;
 }
 
+static bool touches_deleted_node(const cbm_gbuf_edge_t *edge, const void *userdata) {
+    const cbm_gbuf_t *gb = userdata;
+    const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(gb, edge->source_id);
+    const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_id(gb, edge->target_id);
+    /* A worker buffer can reference an id owned by another buffer. Only
+     * cascade through nodes explicitly marked for this deletion. */
+    return (src && !src->qualified_name) || (tgt && !tgt->qualified_name);
+}
+
+int cbm_gbuf_delete_nodes_if(cbm_gbuf_t *gb, cbm_gbuf_node_predicate_fn predicate,
+                             const void *userdata) {
+    if (!gb || !predicate) {
+        return CBM_NOT_FOUND;
+    }
+    int deleted = 0;
+    for (int i = 0; i < gb->nodes.count; i++) {
+        cbm_gbuf_node_t *n = gb->nodes.items[i];
+        if (n->qualified_name && predicate(n, userdata)) {
+            cbm_ht_delete(gb->node_by_qn, n->qualified_name);
+            free(n->qualified_name);
+            n->qualified_name = NULL;
+            deleted++;
+        }
+    }
+    if (!deleted) {
+        return 0;
+    }
+    /* Keep the id lookup live until the edge cascade has seen every mark. */
+    cbm_gbuf_delete_edges_if(gb, touches_deleted_node, gb);
+    cbm_ht_foreach(gb->nodes_by_label, compact_node_index, NULL);
+    cbm_ht_foreach(gb->nodes_by_name, compact_node_index, NULL);
+    int kept = 0;
+    for (int i = 0; i < gb->nodes.count; i++) {
+        cbm_gbuf_node_t *n = gb->nodes.items[i];
+        if (n->qualified_name) {
+            gb->nodes.items[kept++] = n;
+        } else {
+            if (n->id >= 0 && n->id < gb->by_id_cap) {
+                gb->by_id[n->id] = NULL;
+            }
+            free_node_strings(n);
+            free(n);
+        }
+    }
+    gb->nodes.count = kept;
+    return deleted;
+}
+
+static bool has_label(const cbm_gbuf_node_t *n, const void *label) {
+    return n->label && strcmp(n->label, label) == 0;
+}
+
 int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label) {
     if (!gb || !label) {
         return CBM_NOT_FOUND;
     }
-
-    node_ptr_array_t *arr = cbm_ht_get(gb->nodes_by_label, label);
-    if (!arr || arr->count == 0) {
-        return 0;
-    }
-
-    /* Build hash set of deleted node IDs for O(1) lookup */
-    CBMHashTable *deleted_set = cbm_ht_create(arr->count);
-    for (int i = 0; i < arr->count; i++) {
-        const cbm_gbuf_node_t *n = arr->items[i];
-
-        char id_buf[CBM_SZ_32];
-        make_id_key(id_buf, sizeof(id_buf), n->id);
-        cbm_ht_set(deleted_set, strdup(id_buf), intptr_to_ptr(SKIP_ONE));
-
-        /* Remove from primary indexes */
-        cbm_ht_delete(gb->node_by_qn, n->qualified_name);
-        if (n->id >= 0 && n->id < gb->by_id_cap) {
-            gb->by_id[n->id] = NULL;
-        }
-    }
-
-    /* Clear the label array */
-    cbm_da_clear(arr);
-
-    /* Cascade-delete edges referencing deleted nodes */
-    cascade_delete_edges(gb, deleted_set);
-
-    cbm_ht_foreach(deleted_set, free_key_only, NULL);
-    cbm_ht_free(deleted_set);
+    cbm_gbuf_delete_nodes_if(gb, has_label, label);
     return 0;
 }
 
+static bool has_file_path(const cbm_gbuf_node_t *n, const void *path) {
+    return n->file_path && strcmp(n->file_path, path) == 0;
+}
+
 int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path) {
-    if (!gb || !file_path) {
-        return CBM_NOT_FOUND;
-    }
-
-    /* Collect IDs of nodes in this file */
-    CBMHashTable *deleted_set = cbm_ht_create(CBM_SZ_64);
-    int deleted_count = 0;
-    int scanned = 0;
-
-    for (int i = 0; i < gb->nodes.count; i++) {
-        cbm_gbuf_node_t *n = gb->nodes.items[i];
-        scanned++;
-        if (!n->file_path || strcmp(n->file_path, file_path) != 0) {
-            continue;
-        }
-        if (!n->qualified_name || !cbm_ht_get(gb->node_by_qn, n->qualified_name)) {
-            continue;
-        }
-
-        char id_buf[CBM_SZ_32];
-        make_id_key(id_buf, sizeof(id_buf), n->id);
-        cbm_ht_set(deleted_set, strdup(id_buf), intptr_to_ptr(SKIP_ONE));
-
-        /* Remove from secondary indexes */
-        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_label, n->label), n->id);
-        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_name, n->name), n->id);
-
-        /* Remove from primary indexes */
-        cbm_ht_delete(gb->node_by_qn, n->qualified_name);
-        if (n->id >= 0 && n->id < gb->by_id_cap) {
-            gb->by_id[n->id] = NULL;
-        }
-
-        /* NULL out QN so dump's liveness check (cbm_ht_get by QN) fails
-         * even if a new node with the same QN is inserted later via merge. */
-        free(n->qualified_name);
-        n->qualified_name = NULL;
-        deleted_count++;
-    }
-
-    if (deleted_count == 0) {
-        cbm_ht_free(deleted_set);
-        return 0;
-    }
-
-    /* Cascade-delete edges referencing deleted nodes */
-    cascade_delete_edges(gb, deleted_set);
-
-    cbm_ht_foreach(deleted_set, free_key_only, NULL);
-    cbm_ht_free(deleted_set);
-    {
-        char s_buf[CBM_SZ_16];
-        char d_buf[CBM_SZ_16];
-        snprintf(s_buf, sizeof(s_buf), "%d", scanned);
-        snprintf(d_buf, sizeof(d_buf), "%d", deleted_count);
-        cbm_log_info("gbuf.delete_by_file", "file", file_path, "scanned", s_buf, "deleted", d_buf);
-    }
-    return deleted_count;
+    return file_path ? cbm_gbuf_delete_nodes_if(gb, has_file_path, file_path) : CBM_NOT_FOUND;
 }
 
 int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *project) {
@@ -1027,6 +958,48 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
     }
 }
 
+/* A CALLS edge carries the arguments from a single site. Prefer a more
+ * reliable resolution, then the earliest reported site. Read the top-level
+ * keys so a nested argument named "line" cannot move the call site. */
+typedef struct {
+    double confidence;
+    int64_t line;
+} call_site_t;
+
+static call_site_t read_call_site(const char *props) {
+    call_site_t site = {.line = INT64_MAX};
+    yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+    if (doc) {
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *line = yyjson_obj_get(root, "line");
+        if (yyjson_is_int(line) && yyjson_get_sint(line) > 0) {
+            site.line = yyjson_get_sint(line);
+        }
+        site.confidence = yyjson_get_num(yyjson_obj_get(root, "confidence"));
+        yyjson_doc_free(doc);
+    }
+    return site;
+}
+
+static bool replace_edge_properties(const char *type, const char *current, const char *incoming) {
+    if (!incoming || strcmp(incoming, "{}") == 0 || (current && strcmp(current, incoming) == 0)) {
+        return false;
+    }
+    if (!current || strcmp(current, "{}") == 0 || strcmp(type, "CALLS") != 0) {
+        return true;
+    }
+    call_site_t next = read_call_site(incoming);
+    call_site_t prev = read_call_site(current);
+    if (next.confidence != prev.confidence) {
+        return next.confidence > prev.confidence;
+    }
+    if (next.line != prev.line) {
+        return next.line < prev.line;
+    }
+    /* Keep ordinary property updates for synthetic edges without a site. */
+    return next.line == INT64_MAX || strcmp(incoming, current) > 0;
+}
+
 /* ── Edge operations ─────────────────────────────────────────────── */
 
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
@@ -1041,10 +1014,13 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
 
     cbm_gbuf_edge_t *existing = cbm_ht_get(gb->edge_by_key, key);
     if (existing) {
-        /* Merge properties (just replace for now) */
-        if (properties_json && strcmp(properties_json, "{}") != 0) {
+        if (replace_edge_properties(type, existing->properties_json, properties_json)) {
+            char *copy = heap_strdup(properties_json);
+            if (!copy) {
+                return 0;
+            }
             free(existing->properties_json);
-            existing->properties_json = heap_strdup(properties_json);
+            existing->properties_json = copy;
         }
         return existing->id;
     }
@@ -1062,16 +1038,32 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     edge->type = (char *)gb_intern(gb, type);
     edge->properties_json = heap_strdup(properties_json);
 
-    /* Store pointer in array */
+    /* The primary array owns the edge. Do not publish to the secondary
+     * indexes or return a success ID after an allocation failure. */
+    char *owned_key = strdup(key);
+    if (!edge->type || !edge->properties_json || !owned_key) {
+        goto fail_edge;
+    }
+    int before = gb->edges.count;
     cbm_da_push(&gb->edges, edge);
-
-    /* Dedup index */
-    cbm_ht_set(gb->edge_by_key, strdup(key), edge);
+    if (gb->edges.count == before) {
+        goto fail_edge;
+    }
+    if (!cbm_ht_set_checked(gb->edge_by_key, owned_key, edge)) {
+        gb->edges.count--;
+        goto fail_edge;
+    }
 
     /* Secondary indexes */
     register_edge_in_indexes(gb, edge);
 
     return id;
+
+fail_edge:
+    free(owned_key);
+    free(edge->properties_json);
+    free(edge);
+    return 0;
 }
 
 int cbm_gbuf_find_edges_by_source_type(const cbm_gbuf_t *gb, int64_t source_id, const char *type,
@@ -1139,53 +1131,59 @@ int cbm_gbuf_edge_count_by_type(const cbm_gbuf_t *gb, const char *type) {
 }
 
 int cbm_gbuf_delete_edges_by_type(cbm_gbuf_t *gb, const char *type) {
+    return cbm_gbuf_delete_edge_types(gb, type, NULL);
+}
+
+static bool matches_edge_types(const cbm_gbuf_edge_t *e, const void *userdata) {
+    const char *const *types = userdata;
+    return strcmp(e->type, types[0]) == 0 || (types[1] && strcmp(e->type, types[1]) == 0);
+}
+
+int cbm_gbuf_delete_edge_types(cbm_gbuf_t *gb, const char *type, const char *other) {
     if (!gb || !type) {
         return CBM_NOT_FOUND;
     }
+    const char *types[] = {type, other};
+    cbm_gbuf_delete_edges_if(gb, matches_edge_types, types);
+    return 0;
+}
 
-    /* Remove edges of the given type from array and dedup index */
-    int write_idx = 0;
+int cbm_gbuf_delete_edges_if(cbm_gbuf_t *gb, cbm_gbuf_edge_predicate_fn predicate,
+                             const void *userdata) {
+    if (!gb || !predicate) {
+        return CBM_NOT_FOUND;
+    }
+    int deleted = 0;
     for (int i = 0; i < gb->edges.count; i++) {
         cbm_gbuf_edge_t *e = gb->edges.items[i];
-        if (strcmp(e->type, type) == 0) {
+        if (predicate(e, userdata)) {
             char key[EDGE_KEY_BUF];
             make_edge_key(key, sizeof(key), e->source_id, e->target_id, e->type,
                           e->properties_json);
             const char *ekey = cbm_ht_get_key(gb->edge_by_key, key);
             cbm_ht_delete(gb->edge_by_key, key);
             free((void *)ekey);
+            e->type = NULL; /* interned, released with the buffer */
+            deleted++;
+        }
+    }
+    if (!deleted) {
+        return 0;
+    }
+    cbm_ht_foreach(gb->edges_by_source_type, compact_edge_index, NULL);
+    cbm_ht_foreach(gb->edges_by_target_type, compact_edge_index, NULL);
+    cbm_ht_foreach(gb->edges_by_type, compact_edge_index, NULL);
+    int kept = 0;
+    for (int i = 0; i < gb->edges.count; i++) {
+        cbm_gbuf_edge_t *e = gb->edges.items[i];
+        if (e->type) {
+            gb->edges.items[kept++] = e;
+        } else {
             free_edge_strings(e);
             free(e);
-        } else {
-            gb->edges.items[write_idx++] = gb->edges.items[i];
         }
     }
-    gb->edges.count = write_idx;
-
-    /* Rebuild edge secondary indexes */
-    rebuild_edge_secondary_indexes(gb);
-
-    return 0;
-}
-
-int cbm_gbuf_delete_edges_if(cbm_gbuf_t *gb, cbm_gbuf_edge_predicate_fn predicate, void *userdata) {
-    if (!gb || !predicate) {
-        return CBM_NOT_FOUND;
-    }
-    int write_idx = 0;
-    int deleted = 0;
-    for (int i = 0; i < gb->edges.count; i++) {
-        cbm_gbuf_edge_t *edge = gb->edges.items[i];
-        if (predicate(edge, userdata)) {
-            unindex_edge(gb, edge);
-            free_edge_strings(edge);
-            free(edge);
-            deleted++;
-        } else {
-            gb->edges.items[write_idx++] = edge;
-        }
-    }
-    gb->edges.count = write_idx;
+    gb->edges.count = kept;
     return deleted;
 }
 

@@ -1529,6 +1529,7 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
     }
 
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    cbm_js_bindings_t *js = cbm_js_bindings_new(ctx->language);
     WalkState state;
     memset(&state, 0, sizeof(state));
 
@@ -1542,7 +1543,11 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
 
         handle_string_constants(ctx, node, &state);
         handle_objectscript_type_map(ctx, node, &state);
+        int first_call = ctx->result->calls.count;
         handle_calls(ctx, node, spec, &state);
+        if (js) {
+            cbm_js_bindings_visit(js, ctx, node, depth, first_call);
+        }
         handle_usages(ctx, node, spec, &state);
         handle_throws(ctx, node, spec, &state);
         handle_readwrites(ctx, node, spec, &state);
@@ -1576,4 +1581,5 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
     }
 
     ts_tree_cursor_delete(&cursor);
+    cbm_js_bindings_finish(js, ctx->result);
 }

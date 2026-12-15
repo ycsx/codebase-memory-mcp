@@ -56,16 +56,23 @@ void cbm_ts_full_registry_builds_reset(void) {
  * units) overrides. On exhaustion: WARN once per window, then return
  * UNKNOWN — the same graceful degradation the parser already uses for
  * constructs it does not model. -1 = unlimited (no entry point armed it). */
-static _Thread_local long g_ts_type_budget = -1;
+/* Windows long is 32-bit. A cross-file registry with about 32k definitions
+ * already needs more than INT32_MAX units. Keep -1 solely for unlimited work. */
+static _Thread_local int64_t g_ts_type_budget = -1;
 static _Thread_local bool g_ts_type_budget_warned;
 
-static void ts_type_budget_reset(size_t source_len) {
+int64_t cbm_ts_lsp_test_budget_remaining(void) {
+    return g_ts_type_budget;
+}
+
+static void ts_type_budget_reset(uint64_t source_len) {
     const char *e = getenv("CBM_TS_TYPE_BUDGET");
     if (e && e[0]) {
-        long v = atol(e);
+        int64_t v = strtoll(e, NULL, 10);
         g_ts_type_budget = (v > 0) ? v : -1;
     } else {
-        g_ts_type_budget = 1000000 + (long)source_len * 64;
+        const uint64_t max_len = (uint64_t)(INT64_MAX - 1000000) / 64;
+        g_ts_type_budget = source_len > max_len ? INT64_MAX : 1000000 + (int64_t)source_len * 64;
     }
     g_ts_type_budget_warned = false;
 }
@@ -198,8 +205,11 @@ static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, cons
     /* Dynamic budget (see g_ts_type_budget): charge proportional to this
      * slice; on exhaustion degrade to UNKNOWN instead of grinding. */
     if (g_ts_type_budget >= 0) {
-        g_ts_type_budget -= 1 + (long)(len / 16);
-        if (g_ts_type_budget < 0) {
+        int64_t cost = 1 + (int64_t)(len / 16);
+        if (cost > g_ts_type_budget) {
+            /* Stay exhausted until the next reset. A negative balance would
+             * turn the guard off on all subsequent calls in this file. */
+            g_ts_type_budget = 0;
             if (!g_ts_type_budget_warned) {
                 g_ts_type_budget_warned = true;
                 fprintf(stderr,
@@ -209,6 +219,7 @@ static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, cons
             }
             return cbm_type_unknown();
         }
+        g_ts_type_budget -= cost;
     }
 
     // Function type `(params) => returnType` (TS function type literal).
@@ -5034,7 +5045,7 @@ CBMTypeRegistry *cbm_ts_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
     cbm_registry_init(reg, arena);
     cbm_ts_stdlib_register(reg, arena);
     /* Budget scales with the def volume this build parses type texts for. */
-    ts_type_budget_reset((size_t)(def_count > 0 ? def_count : 1) * 1024);
+    ts_type_budget_reset((uint64_t)(def_count > 0 ? def_count : 1) * 1024);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
         if (d->lang != CBM_LANG_JAVASCRIPT && d->lang != CBM_LANG_TYPESCRIPT &&

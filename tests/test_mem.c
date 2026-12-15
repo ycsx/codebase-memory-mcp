@@ -14,6 +14,7 @@
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "cbm.h"
+#include "lsp/type_registry.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -277,8 +278,12 @@ TEST(mem_rss_reflects_external_resident_memory) {
     const size_t threshold = (size_t)32 * 1024 * 1024;
     void *big = malloc(region);
     ASSERT_NOT_NULL(big);
-    memset(big, 0x5A, region);
-    memset(big, 0x5B, region); /* re-touch right before the measurement */
+    /* Ordinary memset calls to an otherwise unread allocation can be
+     * eliminated entirely by Clang. Fault in each page before measuring. */
+    volatile unsigned char *pages = big;
+    for (size_t offset = 0; offset < region; offset += 4096) {
+        pages[offset] = 0x5B;
+    }
     size_t rss = cbm_mem_rss();
     ASSERT_GTE(rss, threshold);
     free(big);
@@ -1126,7 +1131,40 @@ TEST(parallel_extract_with_slab) {
     PASS();
 }
 
+TEST(registry_method_index_lives_in_scratch) {
+    CBMArena result;
+    CBMArena scratch;
+    cbm_arena_init(&result);
+    cbm_arena_init(&scratch);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &result);
+    for (int i = 0; i < 64; i++) {
+        CBMRegisteredFunc method = {
+            .qualified_name = cbm_arena_sprintf(&result, "pkg.Sub.m%d", i),
+            .short_name = cbm_arena_sprintf(&result, "m%d", i),
+            .receiver_type = "pkg.Sub",
+        };
+        cbm_registry_add_func(&reg, method);
+    }
+    size_t before = cbm_arena_total(&result);
+    for (int i = 0; i < 2; i++) {
+        cbm_registry_finalize_into(&reg, &scratch);
+        ASSERT_EQ(cbm_arena_total(&result), before);
+        ASSERT_GTE(cbm_arena_total(&scratch), 64 * sizeof(CBMRegistryHashEntry));
+        const CBMRegisteredFunc *last = cbm_registry_lookup_method(&reg, "pkg.Sub", "m63");
+        ASSERT_NOT_NULL(last);
+        ASSERT_STR_EQ(last->qualified_name, "pkg.Sub.m63");
+    }
+    cbm_arena_destroy(&scratch);
+    cbm_registry_finalize(&reg);
+    ASSERT_GT(cbm_arena_total(&result), before);
+    ASSERT_NOT_NULL(cbm_registry_lookup_method(&reg, "pkg.Sub", "m0"));
+    cbm_arena_destroy(&result);
+    PASS();
+}
+
 SUITE(mem) {
+    RUN_TEST(registry_method_index_lives_in_scratch);
     /* mem API */
     RUN_TEST(mem_rss_tracking);
     RUN_TEST(mem_collect_reclaims);

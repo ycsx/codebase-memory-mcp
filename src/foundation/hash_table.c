@@ -65,6 +65,10 @@ void cbm_ht_free(CBMHashTable *ht) {
     free(ht);
 }
 
+bool cbm_ht_set_checked(CBMHashTable *ht, const char *key, void *value) {
+    return ht && key && !cbm_vt_is_end(cbm_vt_insert(&ht->vt, key, value));
+}
+
 void *cbm_ht_set(CBMHashTable *ht, const char *key, void *value) {
     if (!ht || !key)
         return NULL;

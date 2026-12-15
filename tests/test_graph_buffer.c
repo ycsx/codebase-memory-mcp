@@ -1010,7 +1010,128 @@ TEST(gbuf_flush_skips_orphan_edges) {
 
 /* ── Suite ─────────────────────────────────────────────────────── */
 
+TEST(gbuf_calls_keep_best_site_and_matching_args) {
+    const char *early = "{\"confidence\":0.95,\"args\":[{\"line\":80}],\"line\":9}";
+    const char *late = "{\"args\":[{\"line\":1}],\"line\":20,\"confidence\":0.95}";
+    const char *low = "{\"confidence\":0.5,\"line\":1}";
+    const char *no_line = "{\"confidence\":0.95}";
+    for (int reverse = 0; reverse < 2; reverse++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "p.a", "f.go", 1, 5, "{}");
+        int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "f.go", 6, 10, "{}");
+        const char *sites[] = {no_line, late, early, low};
+        for (int i = 0; i < 4; i++) {
+            ASSERT_GT(cbm_gbuf_insert_edge(gb, a, b, "CALLS", sites[reverse ? 3 - i : i]), 0);
+        }
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        cbm_gbuf_find_edges_by_source_type(gb, a, "CALLS", &edges, &count);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(edges[0]->properties_json, early);
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
+TEST(gbuf_platform_macro_does_not_hide_function) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        for (int i = 0; i < 2; i++) {
+            bool macro = i == reverse;
+            const char *label = macro ? "Macro" : "Function";
+            int line = macro ? 30 : 10;
+            ASSERT(cbm_gbuf_upsert_node(gb, label, "f", "p.f", "p.h", line, line, "{}") > 0);
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "p.f");
+        ASSERT_NOT_NULL(node);
+        ASSERT_STR_EQ(node->label, "Function");
+        ASSERT_EQ(node->start_line, 10);
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
+TEST(gbuf_clear_derived_edges_keeps_calls_and_allows_reinsert) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "p.a", "p.c", 1, 2, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "p.c", 4, 5, "{}");
+    cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, a, b, "SIMILAR_TO", "{}");
+    cbm_gbuf_insert_edge(gb, b, a, "SEMANTICALLY_RELATED", "{}");
+    ASSERT_EQ(cbm_gbuf_delete_edge_types(gb, "SIMILAR_TO", "SEMANTICALLY_RELATED"), 0);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "SEMANTICALLY_RELATED"), 0);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int n = 0;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, b, "CALLS", &edges, &n), 0);
+    ASSERT_EQ(n, 1);
+    ASSERT_EQ(edges[0]->source_id, a);
+    ASSERT(cbm_gbuf_insert_edge(gb, a, b, "SIMILAR_TO", "{\"score\":0.8}") > 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, a, "SIMILAR_TO", &edges, &n), 0);
+    ASSERT_EQ(n, 1);
+    ASSERT_STR_EQ(edges[0]->properties_json, "{\"score\":0.8}");
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+static bool drop_source_pair(const cbm_gbuf_node_t *node, const void *userdata) {
+    (void)userdata;
+    return strcmp(node->file_path, "pair.c") == 0 || strcmp(node->file_path, "pair.h") == 0;
+}
+
+TEST(gbuf_batch_delete_preserves_live_indexes_and_reinsertion) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("batch", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "same", "a.same", "a.c", 1, 2, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "same", "b.same", "pair.c", 1, 2, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "Class", "C", "b.C", "pair.h", 1, 2, "{}");
+    int64_t d = cbm_gbuf_upsert_node(gb, "Function", "live", "d.live", "d.c", 1, 2, "{}");
+    int64_t kept = cbm_gbuf_insert_edge(gb, a, d, "CALLS", "{}");
+    ASSERT_GT(kept, 0);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, a, b, "CALLS", "{}"), 0);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, b, c, "USAGE", "{}"), 0);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, c, d, "USAGE", "{}"), 0);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, b, b, "CALLS", "{}"), 0);
+    ASSERT_EQ(cbm_gbuf_delete_nodes_if(gb, drop_source_pair, NULL), 2);
+    ASSERT_EQ(cbm_gbuf_delete_nodes_if(gb, drop_source_pair, NULL), 0);
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 2);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+    ASSERT_NULL(cbm_gbuf_find_by_id(gb, b));
+    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "b.C"));
+
+    const cbm_gbuf_node_t **nodes = NULL;
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_gbuf_find_by_name(gb, "same", &nodes, &count), 0);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(nodes[0]->id, a);
+    ASSERT_EQ(cbm_gbuf_find_by_label(gb, "Function", &nodes, &count), 0);
+    ASSERT_EQ(count, 2);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, a, "CALLS", &edges, &count), 0);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(edges[0]->id, kept);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, d, "USAGE", &edges, &count), 0);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "USAGE"), 0);
+    ASSERT_EQ(cbm_gbuf_insert_edge(gb, a, d, "CALLS", "{}"), kept);
+
+    int64_t next = cbm_gbuf_upsert_node(gb, "Class", "same", "b.same", "pair.c", 2, 3, "{}");
+    ASSERT_GT(next, b);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, a, next, "CALLS", "{}"), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_label(gb, "Class"), 0);
+    ASSERT_EQ(cbm_gbuf_find_by_name(gb, "same", &nodes, &count), 0);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(nodes[0]->id, a);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(graph_buffer) {
+    RUN_TEST(gbuf_batch_delete_preserves_live_indexes_and_reinsertion);
+    RUN_TEST(gbuf_platform_macro_does_not_hide_function);
+    RUN_TEST(gbuf_clear_derived_edges_keeps_calls_and_allows_reinsert);
+    RUN_TEST(gbuf_calls_keep_best_site_and_matching_args);
     /* Original tests */
     RUN_TEST(gbuf_create_free);
     RUN_TEST(gbuf_free_null);

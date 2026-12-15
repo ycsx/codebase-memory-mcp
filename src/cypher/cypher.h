@@ -169,7 +169,8 @@ typedef struct {
     int type_count;
     const char *direction; /* "outbound", "inbound", "any" */
     int min_hops;          /* default 1 */
-    int max_hops;          /* 0 = unbounded */
+    int max_hops;          /* Explicit zero permits only the source. */
+    bool unbounded;        /* No upper bound was written, e.g. * or *0.. */
 } cbm_rel_pattern_t;
 
 /* A pattern is alternating nodes and relationships:
@@ -195,7 +196,8 @@ typedef struct {
     const char *op; /* "=", "<>", "=~", "CONTAINS", "STARTS WITH", "ENDS WITH",
                        ">", "<", ">=", "<=", "IN", "IS NULL", "IS NOT NULL" */
     const char *value;
-    bool negated; /* NOT prefix */
+    bool negated;                   /* NOT prefix */
+    struct cbm_cypher_regex *regex; /* compiled literal owned by the condition, if valid */
     /* coalesce(var.prop, literal) in WHERE (#874): when set, a missing/empty
      * property value is substituted with this literal before the op runs. */
     const char *coalesce_default;
@@ -293,6 +295,7 @@ struct cbm_query {
     cbm_return_clause_t *ret;            /* NULL if no RETURN */
     cbm_query_t *union_next;             /* next query in UNION chain (NULL if none) */
     bool union_all;                      /* true = UNION ALL, false = UNION */
+    char *invalid_regex;                 /* first invalid literal, for query diagnostics */
     /* UNWIND expr AS var */
     const char *unwind_expr;  /* expression (literal list or var ref) */
     const char *unwind_alias; /* variable name */

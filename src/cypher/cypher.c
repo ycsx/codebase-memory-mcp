@@ -35,7 +35,9 @@ enum {
 #define CYP_DBL_MAX 1e308
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h> // INT_MAX
+#include <math.h>
 #include "foundation/compat_regex.h"
 #include <stddef.h>
 #include <stdint.h> // int64_t
@@ -334,8 +336,22 @@ static bool lex_skip_whitespace_comments(const char *input, int len, int *i) {
         }
         return true;
     }
-    /* SQL-style -- single-line comment */
+    /* SQL-style comments share a prefix with the bracketless relationships
+     * (a)-->(b), (a)<--(b) and (a)--(b). Preserve the two dash tokens when
+     * they connect node patterns. */
     if (*i + SKIP_ONE < len && input[*i] == '-' && input[*i + SKIP_ONE] == '-') {
+        int prev = *i - 1;
+        int next = *i + PAIR_LEN;
+        while (prev >= 0 && isspace((unsigned char)input[prev])) {
+            prev--;
+        }
+        while (next < len && isspace((unsigned char)input[next])) {
+            next++;
+        }
+        if (prev >= 0 && (input[prev] == ')' || input[prev] == '<') && next < len &&
+            (input[next] == '>' || input[next] == '(')) {
+            return false;
+        }
         while (*i < len && input[*i] != '\n') {
             (*i)++;
         }
@@ -431,7 +447,11 @@ void cbm_lex_free(cbm_lex_result_t *r) {
  *  PARSER
  * ══════════════════════════════════════════════════════════════════ */
 
-enum { CYPHER_MAX_PARSE_DEPTH = 256 };
+enum { CYPHER_MAX_PARSE_DEPTH = 256, CYPHER_REGEX_PREVIEW = 128 };
+
+struct cbm_cypher_regex {
+    cbm_regex_t compiled;
+};
 
 typedef struct {
     const cbm_token_t *tokens;
@@ -439,6 +459,7 @@ typedef struct {
     int pos;
     int depth;
     char error[CBM_SZ_512];
+    char invalid_regex[CYPHER_REGEX_PREVIEW];
 } parser_t;
 
 static bool parse_depth_enter(parser_t *p) {
@@ -615,29 +636,36 @@ static int parse_node(parser_t *p, cbm_node_pattern_t *out) {
     return 0;
 }
 
-/* Parse *min..max hop range after the star token has been consumed */
-static void parse_hop_range(parser_t *p, int *min_hops, int *max_hops) {
-    if (check(p, TOK_NUMBER)) {
-        int val = (int)strtol(peek(p)->text, NULL, CBM_DECIMAL_BASE);
-        advance(p);
-        if (match(p, TOK_DOTDOT)) {
-            *min_hops = val;
-            *max_hops =
-                check(p, TOK_NUMBER) ? (int)strtol(advance(p)->text, NULL, CBM_DECIMAL_BASE) : 0;
-        } else {
-            /* *N means 1..N */
-            *min_hops = SKIP_ONE;
-            *max_hops = val;
-        }
-    } else if (match(p, TOK_DOTDOT)) {
-        *min_hops = SKIP_ONE;
-        *max_hops =
-            check(p, TOK_NUMBER) ? (int)strtol(advance(p)->text, NULL, CBM_DECIMAL_BASE) : 0;
-    } else {
-        /* * alone = unbounded */
-        *min_hops = SKIP_ONE;
-        *max_hops = 0;
+static int parse_hop_count(parser_t *p) {
+    const char *text = advance(p)->text;
+    char *end;
+    long long value = strtoll(text, &end, CBM_DECIMAL_BASE);
+    if (end == text || *end || value < 0 || value > INT_MAX) {
+        snprintf(p->error, sizeof(p->error), "hop count must be a non-negative integer up to %d",
+                 INT_MAX);
+        return CBM_NOT_FOUND;
     }
+    return (int)value;
+}
+
+/* Keep the existing *N shorthand for 1..N. An explicit *0 or *0..0 is
+ * different from an omitted upper bound, including when min_hops is zero. */
+static int parse_hop_range(parser_t *p, cbm_rel_pattern_t *rel) {
+    bool has_first = check(p, TOK_NUMBER);
+    int first = has_first ? parse_hop_count(p) : SKIP_ONE;
+    if (first < 0) {
+        return CBM_NOT_FOUND;
+    }
+    if (match(p, TOK_DOTDOT)) {
+        rel->min_hops = first;
+        rel->unbounded = !check(p, TOK_NUMBER);
+        rel->max_hops = rel->unbounded ? 0 : parse_hop_count(p);
+    } else {
+        rel->min_hops = first == 0 ? 0 : SKIP_ONE;
+        rel->unbounded = !has_first;
+        rel->max_hops = has_first ? first : 0;
+    }
+    return rel->max_hops < 0 ? CBM_NOT_FOUND : 0;
 }
 
 /* Parse relationship type list after ':' inside brackets. Returns -1 on error. */
@@ -712,8 +740,8 @@ static int parse_rel_bracket(parser_t *p, cbm_rel_pattern_t *out) {
         }
     }
     /* Optional *hop_range */
-    if (match(p, TOK_STAR)) {
-        parse_hop_range(p, &out->min_hops, &out->max_hops);
+    if (match(p, TOK_STAR) && parse_hop_range(p, out) < 0) {
+        return CBM_NOT_FOUND;
     }
     if (!expect(p, TOK_RBRACKET)) {
         return CBM_NOT_FOUND;
@@ -775,6 +803,10 @@ static void expr_free(cbm_expr_t *e) {
             safe_str_free(&cur->cond.property);
             safe_str_free(&cur->cond.op);
             safe_str_free(&cur->cond.value);
+            if (cur->cond.regex) {
+                cbm_regfree(&cur->cond.regex->compiled);
+                free(cur->cond.regex);
+            }
             safe_str_free(&cur->cond.coalesce_default);
             for (int i = 0; i < cur->cond.in_value_count; i++) {
                 safe_str_free(&cur->cond.in_values[i]);
@@ -870,6 +902,8 @@ static bool is_multiarg_func_call(parser_t *p);
 static int parse_multiarg_func_item(parser_t *p, cbm_return_item_t *item);
 static bool is_named_func_call(parser_t *p);
 static int parse_named_func_item(parser_t *p, cbm_return_item_t *item);
+static bool is_string_func_tok(cbm_token_type_t t);
+static int parse_string_func_item(parser_t *p, cbm_return_item_t *item);
 
 /* Free a multi-arg function argument array. */
 static void func_args_free(cbm_func_arg_t *args, int count) {
@@ -1124,6 +1158,38 @@ static cbm_expr_t *parse_condition_op(parser_t *p, cbm_condition_t *c) {
         return NULL;
     }
 
+    /* The RHS of =~ is a literal. Compile once even for an empty scan, so
+     * invalid patterns are reported independently of row count and NOT. */
+    if (strcmp(c->op, "=~") == 0) {
+        c->regex = malloc(sizeof(*c->regex));
+        if (!c->regex) {
+            snprintf(p->error, sizeof(p->error), "out of memory compiling regex");
+            cond_func_fields_free(c);
+            safe_str_free(&c->variable);
+            safe_str_free(&c->property);
+            safe_str_free(&c->op);
+            safe_str_free(&c->value);
+            safe_str_free(&c->coalesce_default);
+            return NULL;
+        }
+        if (cbm_regcomp(&c->regex->compiled, c->value, CBM_REG_EXTENDED | CBM_REG_NOSUB) != 0) {
+            free(c->regex);
+            c->regex = NULL;
+            if (!p->invalid_regex[0]) {
+                size_t len = strlen(c->value);
+                if (len >= sizeof(p->invalid_regex)) {
+                    len = sizeof(p->invalid_regex) - sizeof("...");
+                    while (len && ((unsigned char)c->value[len] & 0xc0) == 0x80) {
+                        len--;
+                    }
+                    memcpy(p->invalid_regex, c->value, len);
+                    memcpy(p->invalid_regex + len, "...", sizeof("..."));
+                } else {
+                    memcpy(p->invalid_regex, c->value, len + 1);
+                }
+            }
+        }
+    }
     return expr_leaf(*c);
 }
 
@@ -1134,13 +1200,21 @@ enum { COND_LHS_COMPLETE = 1 };
  * Returns CBM_NOT_FOUND on error, 0 when an operator/value should follow, and
  * COND_LHS_COMPLETE when the condition is already complete (label test). */
 static int parse_condition_lhs(parser_t *p, cbm_condition_t *c) {
-    if (is_multiarg_func_call(p) || is_named_func_call(p)) {
+    bool multi = is_multiarg_func_call(p);
+    bool string_func = is_string_func_tok(peek(p)->type);
+    if (multi || string_func || is_named_func_call(p)) {
         /* Scalar function LHS: coalesce(f.depth, 0) >= 2 or type(r) = "CALLS".
          * Reuse the RETURN-item parsers, then move ownership into the condition. */
         cbm_return_item_t fitem;
         memset(&fitem, 0, sizeof(fitem));
-        int rc = is_multiarg_func_call(p) ? parse_multiarg_func_item(p, &fitem)
-                                          : parse_named_func_item(p, &fitem);
+        int rc;
+        if (multi) {
+            rc = parse_multiarg_func_item(p, &fitem);
+        } else if (string_func) {
+            rc = parse_string_func_item(p, &fitem);
+        } else {
+            rc = parse_named_func_item(p, &fitem);
+        }
         if (rc < 0) {
             func_item_fields_free(&fitem);
             return CBM_NOT_FOUND;
@@ -2084,6 +2158,9 @@ int cbm_parse(const cbm_token_t *tokens, int token_count, // NOLINT(misc-no-recu
         return CBM_NOT_FOUND;
     }
 
+    if (p.invalid_regex[0]) {
+        q->invalid_regex = heap_strdup(p.invalid_regex);
+    }
     out->query = q;
     return 0;
 }
@@ -2197,6 +2274,7 @@ void cbm_query_free(cbm_query_t *q) {
         free_return_clause(q->ret);
         safe_str_free(&q->unwind_expr);
         safe_str_free(&q->unwind_alias);
+        free(q->invalid_regex);
         free(q);
         q = next;
     }
@@ -2270,9 +2348,9 @@ static const char *node_string_field(const cbm_node_t *n, const char *prop) {
 static const char *json_extract_prop(const char *json, const char *key, char *buf, size_t buf_sz);
 static void node_fields_free(cbm_node_t *n); /* defined below; used by the stub re-fetch */
 
-static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t *store) {
+static const char *node_prop_nullable(const cbm_node_t *n, const char *prop, cbm_store_t *store) {
     if (!n || !prop) {
-        return "";
+        return NULL;
     }
     const char *str = node_string_field(n, prop);
     if (str && str[0]) {
@@ -2313,7 +2391,7 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
      * WHERE/RETURN, e.g. WHERE n.loop_depth >= 2. */
     if (n->properties_json && n->properties_json[0] == '{') {
         const char *v = json_extract_prop(n->properties_json, prop, out, CBM_SZ_512);
-        if (v && v[0]) {
+        if (v) {
             return v;
         }
     }
@@ -2330,7 +2408,7 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
         if (cbm_store_find_node_by_id(store, n->id, &full) == CBM_STORE_OK) {
             const char *res = NULL;
             const char *rv = node_string_field(&full, prop);
-            if (rv && rv[0]) {
+            if (rv) {
                 snprintf(out, CBM_SZ_512, "%s", rv);
                 res = out;
             } else if (strcmp(prop, "start_line") == 0) {
@@ -2341,7 +2419,7 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
                 res = out;
             } else if (full.properties_json && full.properties_json[0] == '{') {
                 const char *jv = json_extract_prop(full.properties_json, prop, out, CBM_SZ_512);
-                if (jv && jv[0]) {
+                if (jv) {
                     res = out;
                 }
             }
@@ -2351,7 +2429,12 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
             }
         }
     }
-    return "";
+    return str;
+}
+
+static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t *store) {
+    const char *value = node_prop_nullable(n, prop, store);
+    return value ? value : "";
 }
 
 /* Extract a string value from JSON properties_json by key.
@@ -2359,21 +2442,22 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
  * Handles both string values ("key":"value") and numeric values ("key":1.5). */
 static const char *json_extract_prop(const char *json, const char *key, char *buf, size_t buf_sz) {
     if (!json || !key) {
-        buf[0] = '\0';
-        return buf;
+        return NULL;
     }
     /* Build search pattern: "key": */
     char pattern[CBM_SZ_256];
     snprintf(pattern, sizeof(pattern), "\"%s\":", key);
     const char *p = strstr(json, pattern);
     if (!p) {
-        buf[0] = '\0';
-        return buf;
+        return NULL;
     }
     p += strlen(pattern);
     /* Skip whitespace */
     while (*p == ' ' || *p == '\t') {
         p++;
+    }
+    if (strncmp(p, "null", 4) == 0) {
+        return NULL;
     }
     if (*p == '"') {
         /* String value — honor backslash escapes: without this, an embedded \"
@@ -2431,7 +2515,7 @@ static const char *json_extract_prop(const char *json, const char *key, char *bu
 /* Get edge property by name. Uses rotating static buffers to allow
  * multiple concurrent calls (e.g. projecting r.url_path, r.confidence
  * in the same row). */
-static const char *edge_prop(const cbm_edge_t *e, const char *prop) {
+static const char *edge_prop_nullable(const cbm_edge_t *e, const char *prop) {
     if (!e || !prop) {
         return "";
     }
@@ -2439,11 +2523,15 @@ static const char *edge_prop(const cbm_edge_t *e, const char *prop) {
         return e->type ? e->type : "";
     }
     /* Rotate through 8 static buffers so multiple props can be accessed per row */
-    static char ebufs[CYP_BUF_8][CBM_SZ_512];
-    static int ebuf_idx = 0;
+    static _Thread_local char ebufs[CYP_BUF_8][CBM_SZ_512];
+    static _Thread_local unsigned ebuf_idx;
     char *buf = ebufs[ebuf_idx++ & CYP_EBUF_MASK];
-    json_extract_prop(e->properties_json, prop, buf, CBM_SZ_512);
-    return buf;
+    return json_extract_prop(e->properties_json, prop, buf, CBM_SZ_512);
+}
+
+static const char *edge_prop(const cbm_edge_t *e, const char *prop) {
+    const char *value = edge_prop_nullable(e, prop);
+    return value ? value : "";
 }
 
 /* Find an edge variable in a binding */
@@ -2615,15 +2703,6 @@ static bool eval_comparison_op(const char *op, const char *actual, const char *e
     if (strcmp(op, "<>") == 0) {
         return strcmp(actual, expected) != 0;
     }
-    if (strcmp(op, "=~") == 0) {
-        cbm_regex_t re;
-        if (cbm_regcomp(&re, expected, CBM_REG_EXTENDED | CBM_REG_NOSUB) != 0) {
-            return false;
-        }
-        int rc = cbm_regexec(&re, actual, 0, NULL, 0);
-        cbm_regfree(&re);
-        return rc == 0;
-    }
     if (strcmp(op, "CONTAINS") == 0) {
         return strstr(actual, expected) != NULL;
     }
@@ -2729,7 +2808,11 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
         return c->negated ? !result : result;
     }
 
-    result = eval_comparison_op(c->op, actual, c->value);
+    if (strcmp(c->op, "=~") == 0) {
+        result = c->regex && cbm_regexec(&c->regex->compiled, actual, 0, NULL, 0) == 0;
+    } else {
+        result = eval_comparison_op(c->op, actual, c->value);
+    }
     return c->negated ? !result : result;
 }
 
@@ -2901,20 +2984,20 @@ void cbm_cypher_test_set_deadline_ms(int64_t budget_ms) {
 
 /* ── Binding virtual variables (for WITH clause) ──────────────── */
 
-static const char *binding_get_virtual(binding_t *b, const char *var, const char *prop) {
+static const char *binding_get_nullable(binding_t *b, const char *var, const char *prop) {
     if (!var) {
-        return "";
+        return NULL;
     }
-    /* Check virtual vars first (from WITH projection) */
-    char full[CBM_SZ_256];
+    /* A WITH projection may register "var.prop" as a virtual variable.
+     * Avoid constructing a potentially truncated name on the stack. */
     if (prop) {
-        snprintf(full, sizeof(full), "%s.%s", var, prop);
-    } else {
-        snprintf(full, sizeof(full), "%s", var);
-    }
-    for (int i = 0; i < b->var_count; i++) {
-        if (strcmp(b->var_names[i], full) == 0) {
-            return b->var_nodes[i].name ? b->var_nodes[i].name : "";
+        size_t len = strlen(var);
+        for (int i = 0; i < b->var_count; i++) {
+            const char *name = b->var_names[i];
+            if (strncmp(name, var, len) == 0 && name[len] == '.' &&
+                strcmp(name + len + 1, prop) == 0) {
+                return b->var_nodes[i].name ? b->var_nodes[i].name : "";
+            }
         }
     }
     /* Fall through to normal lookup */
@@ -2923,16 +3006,24 @@ static const char *binding_get_virtual(binding_t *b, const char *var, const char
         /* Bare `RETURN r` on an edge: surface the full properties JSON
          * (or "{}" if none) so callers can inspect timestamps, weights,
          * etc. without naming each property. */
-        return prop ? edge_prop(e, prop) : (e->properties_json ? e->properties_json : "{}");
+        return prop ? edge_prop_nullable(e, prop)
+                    : (e->properties_json ? e->properties_json : "{}");
     }
     cbm_node_t *n = binding_get(b, var);
     if (n) {
         if (prop) {
-            return node_prop(n, prop, b->store);
+            return node_prop_nullable(n, prop, b->store);
         }
         return n->name ? n->name : "";
     }
-    return "";
+    return NULL;
+}
+
+/* Projection renders an absent binding as an empty string. COUNT needs to
+ * distinguish that case from a real value whose string happens to be empty. */
+static const char *binding_get_virtual(binding_t *b, const char *var, const char *prop) {
+    const char *value = binding_get_nullable(b, var, prop);
+    return value ? value : "";
 }
 
 /* ── String function application ──────────────────────────────── */
@@ -3033,16 +3124,21 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
 
 /* ── CASE expression evaluation ───────────────────────────────── */
 
-static const char *eval_case_expr(const cbm_case_expr_t *k, binding_t *b) {
+static const char *eval_case_nullable(const cbm_case_expr_t *k, binding_t *b) {
     if (!k) {
-        return "";
+        return NULL;
     }
     for (int i = 0; i < k->branch_count; i++) {
         if (eval_expr(k->branches[i].when_expr, b)) {
-            return k->branches[i].then_val ? k->branches[i].then_val : "";
+            return k->branches[i].then_val;
         }
     }
-    return k->else_val ? k->else_val : "";
+    return k->else_val;
+}
+
+static const char *eval_case_expr(const cbm_case_expr_t *k, binding_t *b) {
+    const char *value = eval_case_nullable(k, b);
+    return value ? value : "";
 }
 
 /* ── Scan nodes for a pattern ─────────────────────────────────── */
@@ -3112,10 +3208,11 @@ static void scan_pattern_nodes(cbm_store_t *store, const char *project, int max_
     } else if (first->label) {
         cbm_store_find_nodes_by_label(store, project, first->label, out_nodes, out_count);
     } else {
-        cbm_search_params_t params = {.project = project,
-                                      .min_degree = CYP_FOUND_NONE,
-                                      .max_degree = CYP_FOUND_NONE,
-                                      .limit = max_rows * CYP_GROWTH_10};
+        cbm_search_params_t params = {
+            .project = project,
+            .min_degree = CYP_FOUND_NONE,
+            .max_degree = CYP_FOUND_NONE,
+            .limit = max_rows > INT_MAX / CYP_GROWTH_10 ? INT_MAX : max_rows * CYP_GROWTH_10};
         cbm_search_output_t sout = {0};
         cbm_store_search(store, &params, &sout);
         *out_count = sout.count;
@@ -3150,22 +3247,53 @@ static void scan_pattern_nodes(cbm_store_t *store, const char *project, int max_
 
 /* ── Expand one pattern's relationships on a set of bindings ──── */
 
+static _Thread_local const char *g_cypher_execution_error;
+
+/* The expansion budget is a logical limit, not an allocation request.
+ * Grow only for actual matches and optional fallback rows. */
+typedef struct {
+    binding_t *rows;
+    int count;
+    int capacity;
+    int limit;
+} binding_batch_t;
+
+/* Takes ownership of the row even on failure. */
+static void batch_append(binding_batch_t *batch, binding_t *row) {
+    if (batch->count == batch->capacity) {
+        size_t next = batch->capacity ? (size_t)batch->capacity * 2 : CYP_INIT_CAP4;
+        binding_t *grown = next <= INT_MAX && next <= SIZE_MAX / sizeof(*grown)
+                               ? realloc(batch->rows, next * sizeof(*grown))
+                               : NULL;
+        if (!grown) {
+            binding_free(row);
+            g_cypher_execution_error = "query aborted: out of memory expanding relationships";
+            return;
+        }
+        batch->rows = grown;
+        batch->capacity = (int)next;
+    }
+    batch->rows[batch->count++] = *row;
+}
+
 /* Process edges: look up target node, filter by label/props, add binding.
  * `inbound` controls which end of the edge is the target id. */
 static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count, bool inbound,
                           const cbm_node_pattern_t *target_node, binding_t *b, const char *to_var,
-                          const char *rel_var, binding_t *new_bindings, int *new_count, int max_new,
-                          int *match_count) {
+                          const char *rel_var, binding_batch_t *batch, int *match_count) {
     /* When the terminal node variable is ALREADY bound (e.g. the second pattern
      * `(c)-[:CALLS]->(f)` where `f` came from an earlier MATCH), we must FILTER
      * to edges that actually reach the bound node — not overwrite the caller's
      * `f` binding with whatever node the edge leads to. Overwriting corrupted
      * the result of dead-code queries and produced wrong rows (#627). */
-    cbm_node_t *bound_to = binding_get(b, to_var);
+    cbm_node_t *bound_to = target_node->variable ? binding_get(b, to_var) : NULL;
     int64_t bound_to_id = bound_to ? bound_to->id : 0;
     /* The budget caps materialization, not detection. OPTIONAL fallback needs
      * match_count to remain truthful after the output budget is saturated. */
     for (int ei = 0; ei < edge_count; ei++) {
+        if (cbm_store_edge_uses_foreign_id(edges[ei].type)) {
+            continue;
+        }
         int64_t tid = inbound ? edges[ei].source_id : edges[ei].target_id;
         if (bound_to && tid != bound_to_id) {
             continue; /* edge does not reach the already-bound terminal node */
@@ -3183,14 +3311,14 @@ static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count,
             continue;
         }
         (*match_count)++;
-        if (*new_count < max_new) {
+        if (batch->count < batch->limit) {
             binding_t nb = {0};
             binding_copy(&nb, b);
             binding_set(&nb, to_var, &found);
             if (rel_var) {
                 binding_set_edge(&nb, rel_var, &edges[ei]);
             }
-            new_bindings[(*new_count)++] = nb;
+            batch_append(batch, &nb);
         }
         node_fields_free(&found);
     }
@@ -3203,17 +3331,18 @@ static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count,
 /* C11 _Thread_local directly: cypher.c stays windows.h-free (compat.h pulls
  * in windows.h, whose legacy `far` macro breaks this file's identifiers). */
 static _Thread_local int g_cypher_depth_clamped = 0;
+static _Thread_local bool g_cypher_traversal_truncated = false;
+enum { CYPHER_TRAVERSAL_LIMIT = 100 };
 
 static void expand_var_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
                               cbm_node_pattern_t *target_node, binding_t *b, cbm_node_t *src,
-                              const char *to_var, binding_t *new_bindings, int *new_count,
-                              int max_new, int *match_count) {
+                              const char *to_var, binding_batch_t *batch, int *match_count) {
     /* Clamp BOTH the explicit (`*1..N`) and unbounded (`*`, `*..m`) forms to the
      * engine ceiling: an explicit N above the cap was previously honoured
      * verbatim, driving cbm_store_bfs to an unbounded hop count (#887). WARN on
      * clamp — never a silent truncation. */
     int depth_cap = cbm_cypher_max_depth();
-    int max_depth = rel->max_hops > 0 ? rel->max_hops : depth_cap;
+    int max_depth = rel->unbounded ? depth_cap : rel->max_hops;
     if (max_depth > depth_cap) {
         char req_buf[16];
         char cap_buf[16];
@@ -3223,26 +3352,50 @@ static void expand_var_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
         g_cypher_depth_clamped = depth_cap; /* surfaced as result->warning (#797) */
         max_depth = depth_cap;
     }
+    if (rel->min_hops > max_depth) {
+        return;
+    }
+    bool include_source = rel->min_hops == 0;
     cbm_traverse_result_t tr = {0};
-    const char *dir = rel->direction ? rel->direction : "outbound";
-    cbm_store_bfs(store, src->id, dir, rel->types, rel->type_count, max_depth, CBM_PERCENT, &tr);
-    for (int v = 0; v < tr.visited_count; v++) {
-        cbm_node_hop_t *hop = &tr.visited[v];
-        if (hop->hop < rel->min_hops) {
+    /* Match fixed-length semantics for an omitted type, undirected edges and
+     * a terminal variable that was already bound by an earlier pattern. */
+    cbm_bfs_options_t opts = {
+        .direction = rel->direction,
+        .edge_types = rel->types,
+        .edge_type_count = rel->type_count,
+        .max_depth = max_depth,
+        .max_results = CYPHER_TRAVERSAL_LIMIT - (include_source ? 1 : 0),
+        .exclude_roots = include_source,
+        .edges = CBM_BFS_NODES,
+    };
+    if (cbm_store_traverse(store, src, 1, &opts, &tr) != CBM_STORE_OK) {
+        g_cypher_execution_error = "query aborted: graph traversal failed";
+        return;
+    }
+    g_cypher_traversal_truncated |= tr.truncated;
+    const cbm_node_t *bound_to = target_node->variable ? binding_get(b, to_var) : NULL;
+    /* The zero-hop endpoint is the source itself, with the same label,
+     * property and binding constraints as every other candidate. */
+    for (int v = include_source ? -1 : 0; v < tr.visited_count; v++) {
+        if (v >= 0 && tr.visited[v].hop < rel->min_hops) {
             continue;
         }
-        if (target_node->label && !label_alt_matches(hop->node.label, target_node->label)) {
+        cbm_node_t *candidate = v < 0 ? src : &tr.visited[v].node;
+        if (bound_to && candidate->id != bound_to->id) {
             continue;
         }
-        if (!check_inline_props(&hop->node, target_node->props, target_node->prop_count, store)) {
+        if (target_node->label && !label_alt_matches(candidate->label, target_node->label)) {
+            continue;
+        }
+        if (!check_inline_props(candidate, target_node->props, target_node->prop_count, store)) {
             continue;
         }
         (*match_count)++;
-        if (*new_count < max_new) {
+        if (batch->count < batch->limit) {
             binding_t nb = {0};
             binding_copy(&nb, b);
-            binding_set(&nb, to_var, &hop->node);
-            new_bindings[(*new_count)++] = nb;
+            binding_set(&nb, to_var, candidate);
+            batch_append(batch, &nb);
         }
     }
     cbm_store_traverse_free(&tr);
@@ -3251,8 +3404,7 @@ static void expand_var_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
 /* Expand fixed-length (1-hop) relationship edges */
 static void expand_fixed_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
                                 cbm_node_pattern_t *target_node, binding_t *b, cbm_node_t *src,
-                                const char *to_var, binding_t *new_bindings, int *new_count,
-                                int max_new, int *match_count) {
+                                const char *to_var, binding_batch_t *batch, int *match_count) {
     bool is_inbound = rel->direction && strcmp(rel->direction, "inbound") == 0;
     bool is_any = rel->direction && strcmp(rel->direction, "any") == 0;
     const char *rel_var = rel->variable;
@@ -3269,7 +3421,7 @@ static void expand_fixed_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
                                                     &edge_count);
             }
             process_edges(store, edges, edge_count, is_inbound, target_node, b, to_var, rel_var,
-                          new_bindings, new_count, max_new, match_count);
+                          batch, match_count);
             cbm_store_free_edges(edges, edge_count);
         }
         if (is_any) {
@@ -3279,7 +3431,7 @@ static void expand_fixed_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
                 cbm_store_find_edges_by_target_type(store, src->id, rel->types[ti], &edges,
                                                     &edge_count);
                 process_edges(store, edges, edge_count, true, target_node, b, to_var, rel_var,
-                              new_bindings, new_count, max_new, match_count);
+                              batch, match_count);
                 cbm_store_free_edges(edges, edge_count);
             }
         }
@@ -3291,15 +3443,15 @@ static void expand_fixed_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
         } else {
             cbm_store_find_edges_by_source(store, src->id, &edges, &edge_count);
         }
-        process_edges(store, edges, edge_count, is_inbound, target_node, b, to_var, rel_var,
-                      new_bindings, new_count, max_new, match_count);
+        process_edges(store, edges, edge_count, is_inbound, target_node, b, to_var, rel_var, batch,
+                      match_count);
         cbm_store_free_edges(edges, edge_count);
         if (is_any) {
             edges = NULL;
             edge_count = 0;
             cbm_store_find_edges_by_target(store, src->id, &edges, &edge_count);
-            process_edges(store, edges, edge_count, true, target_node, b, to_var, rel_var,
-                          new_bindings, new_count, max_new, match_count);
+            process_edges(store, edges, edge_count, true, target_node, b, to_var, rel_var, batch,
+                          match_count);
             cbm_store_free_edges(edges, edge_count);
         }
     }
@@ -3311,7 +3463,7 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
     for (int ri = 0; ri < pat->rel_count; ri++) {
         /* #601: stop expanding further hops once the wall-clock budget is spent
          * (an unbounded expansion is exactly what blows up here). */
-        if (cypher_deadline_exceeded()) {
+        if (g_cypher_execution_error || cypher_deadline_exceeded()) {
             return;
         }
         cbm_rel_pattern_t *rel = &pat->rels[ri];
@@ -3320,20 +3472,8 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
 
         bool is_variable_length = (rel->min_hops != SKIP_ONE || rel->max_hops != SKIP_ONE);
 
-        /* Size this hop's output for BOTH writers without dropping any row: the
-         * expansion helpers emit at most max_new = bind_cap*10 rows (they stop at
-         * max_new), and the OPTIONAL fallback emits at most one row per source
-         * (<= *bind_count). A source either matches (feeds the expansion) or takes
-         * the fallback, never both, so the two counts are additive and bounded by
-         * max_new + *bind_count. Computed in size_t so the product cannot overflow.
-         * The previous "+ 1" sizing fit only a SINGLE fallback row after a
-         * saturated expansion; a second one ran off the end (heap OOB, CWE-787). */
-        size_t alloc_n = (size_t)*bind_cap * (size_t)CYP_GROWTH_10 + (size_t)*bind_count;
-        binding_t *new_bindings = malloc(alloc_n * sizeof(binding_t));
-        if (!new_bindings) {
-            return; /* OOM: leave existing bindings untouched rather than corrupt */
-        }
-        int new_count = 0;
+        binding_batch_t batch = {
+            .limit = *bind_cap > INT_MAX / CYP_GROWTH_10 ? INT_MAX : *bind_cap * CYP_GROWTH_10};
 
         for (int bi = 0; bi < *bind_count; bi++) {
             if ((bi & CYPHER_DEADLINE_CHECK_MASK) == 0 && cypher_deadline_exceeded()) {
@@ -3347,24 +3487,23 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
 
             int match_count = 0;
 
-            int max_new = *bind_cap * CYP_GROWTH_10;
             if (is_variable_length) {
-                expand_var_length(store, rel, target_node, b, src, to_var, new_bindings, &new_count,
-                                  max_new, &match_count);
+                expand_var_length(store, rel, target_node, b, src, to_var, &batch, &match_count);
             } else {
-                expand_fixed_length(store, rel, target_node, b, src, to_var, new_bindings,
-                                    &new_count, max_new, &match_count);
+                expand_fixed_length(store, rel, target_node, b, src, to_var, &batch, &match_count);
             }
 
-            /* OPTIONAL MATCH: no expansion for this source, so keep the binding
-             * with the target unbound (projection renders it ""). The buffer is
-             * sized max_new + *bind_count precisely so every such fallback row has
-             * a slot -- no guard needed, and no OPTIONAL no-match row is dropped. */
+            if (g_cypher_execution_error) {
+                break;
+            }
+
+            /* OPTIONAL fallback is independent of the match materialization
+             * budget. Keep one unbound row for every unmatched source. */
             if (is_optional && match_count == 0) {
                 binding_t nb = {0};
                 binding_copy(&nb, b);
                 /* Don't set to_var — it remains unbound; projection returns "" */
-                new_bindings[new_count++] = nb;
+                batch_append(&batch, &nb);
             }
         }
 
@@ -3372,8 +3511,8 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
             binding_free(&(*bindings)[bi]);
         }
         free(*bindings);
-        *bindings = new_bindings;
-        *bind_count = new_count;
+        *bindings = batch.rows;
+        *bind_count = batch.count;
         *var_name = to_var;
     }
 }
@@ -3396,69 +3535,130 @@ static int rb_find_order_column(const result_builder_t *rb, const cbm_return_cla
     return CBM_NOT_FOUND;
 }
 
-/* Check whether a column contains numeric data by examining the first non-empty value */
-static bool rb_is_numeric_column(const result_builder_t *rb, int col) {
-    for (int i = 0; i < rb->row_count; i++) {
-        const char *v = rb->rows[i][col];
-        if (v && *v) {
-            const char *p2 = (*v == '-') ? v + SKIP_ONE : v;
-            if (*p2 == '\0') {
-                return false;
-            }
-            for (; *p2; p2++) {
-                if (*p2 < '0' || *p2 > '9') {
-                    return false;
-                }
-            }
-            return true;
-        }
+/* Sort lightweight keys, then permute rows once. Both WITH and RETURN use
+ * the same comparison rules. Original position is the final tie-breaker. */
+typedef enum { ORDER_INTEGER, ORDER_REAL, ORDER_TEXT } order_kind_t;
+typedef struct {
+    int count;
+    order_kind_t kind[CBM_CYPHER_ORDER_KEYS_MAX];
+    bool desc[CBM_CYPHER_ORDER_KEYS_MAX];
+} order_plan_t;
+
+typedef union {
+    const char *text;
+    int64_t integer;
+    double real;
+} order_value_t;
+
+typedef struct {
+    const order_plan_t *plan;
+    int source;
+    order_value_t keys[CBM_CYPHER_ORDER_KEYS_MAX];
+} order_row_t;
+
+static order_kind_t order_value_kind(const char *value) {
+    if (!value[0]) {
+        return ORDER_INTEGER; /* Missing numeric fields compare as zero. */
     }
-    return false;
+    char *end;
+    errno = 0;
+    strtoll(value, &end, CBM_DECIMAL_BASE);
+    if (end != value && !*end) {
+        return errno == ERANGE ? ORDER_TEXT : ORDER_INTEGER;
+    }
+    double number = strtod(value, &end);
+    return end != value && !*end && isfinite(number) ? ORDER_REAL : ORDER_TEXT;
 }
 
-static void rb_apply_order_by(result_builder_t *rb, const cbm_return_clause_t *ret) {
-    if (ret->order_key_count == 0) {
+static int order_row_compare(const void *lhs, const void *rhs) {
+    const order_row_t *a = lhs;
+    const order_row_t *b = rhs;
+    for (int k = 0; k < a->plan->count; k++) {
+        order_value_t x = a->keys[k];
+        order_value_t y = b->keys[k];
+        int cmp;
+        if (a->plan->kind[k] == ORDER_INTEGER) {
+            cmp = (x.integer > y.integer) - (x.integer < y.integer);
+        } else if (a->plan->kind[k] == ORDER_REAL) {
+            cmp = (x.real > y.real) - (x.real < y.real);
+        } else {
+            cmp = strcmp(x.text, y.text);
+        }
+        if (cmp) {
+            return (cmp < 0) != a->plan->desc[k] ? -1 : 1;
+        }
+    }
+    return (a->source > b->source) - (a->source < b->source);
+}
+
+/* Exactly one input is present: result rows or virtual WITH bindings. */
+static void order_projected_rows(result_builder_t *rb, binding_t *bindings, int count,
+                                 const cbm_return_clause_t *clause) {
+    if (clause->order_key_count == 0 || count < 2) {
         return;
     }
-
-    int cols[CBM_CYPHER_ORDER_KEYS_MAX];
-    bool numeric[CBM_CYPHER_ORDER_KEYS_MAX];
-    bool descs[CBM_CYPHER_ORDER_KEYS_MAX];
-    int keys = 0;
-    for (int k = 0; k < ret->order_key_count; k++) {
-        int order_col = rb_find_order_column(rb, ret, ret->order_keys[k]);
-        if (order_col < 0) {
+    order_plan_t plan = {0};
+    order_row_t *rows = calloc((size_t)count, sizeof(*rows));
+    if (!rows) {
+        g_cypher_execution_error = "query aborted: out of memory sorting rows";
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        rows[i].plan = &plan;
+        rows[i].source = i;
+    }
+    for (int k = 0; k < clause->order_key_count; k++) {
+        const char *key = clause->order_keys[k];
+        int col = rb ? rb_find_order_column(rb, clause, key) : 0;
+        if (rb && (col < 0 || col >= rb->col_count)) {
             continue;
         }
-        cols[keys] = order_col;
-        numeric[keys] = rb_is_numeric_column(rb, order_col);
-        descs[keys] = ret->order_descs[k];
-        keys++;
-    }
-    if (keys == 0) {
-        return;
-    }
-    for (int i = 0; i < rb->row_count - SKIP_ONE; i++) {
-        for (int j = 0; j < rb->row_count - i - SKIP_ONE; j++) {
-            int cmp = 0;
-            for (int k = 0; k < keys && cmp == 0; k++) {
-                if (numeric[k]) {
-                    cmp = (int)strtol(rb->rows[j][cols[k]], NULL, CBM_DECIMAL_BASE) -
-                          (int)strtol(rb->rows[j + SKIP_ONE][cols[k]], NULL, CBM_DECIMAL_BASE);
-                } else {
-                    cmp = strcmp(rb->rows[j][cols[k]], rb->rows[j + SKIP_ONE][cols[k]]);
-                }
-                if (descs[k]) {
-                    cmp = -cmp;
+        int slot = plan.count++;
+        plan.desc[slot] = clause->order_descs[k];
+        /* Infer one type per column. Switching between numeric and text
+         * comparisons per pair would make the comparator non-transitive. */
+        for (int i = 0; i < count; i++) {
+            const char *s = rb ? rb->rows[i][col] : binding_get_virtual(&bindings[i], key, NULL);
+            rows[i].keys[slot].text = s;
+            if (plan.kind[slot] != ORDER_TEXT) {
+                order_kind_t kind = order_value_kind(s);
+                if (kind > plan.kind[slot]) {
+                    plan.kind[slot] = kind;
                 }
             }
-            if (cmp > 0) {
-                const char **tmp = rb->rows[j];
-                rb->rows[j] = rb->rows[j + SKIP_ONE];
-                rb->rows[j + SKIP_ONE] = tmp;
+        }
+        if (plan.kind[slot] != ORDER_TEXT) {
+            for (int i = 0; i < count; i++) {
+                const char *text = rows[i].keys[slot].text;
+                if (plan.kind[slot] == ORDER_INTEGER) {
+                    rows[i].keys[slot].integer = strtoll(text, NULL, CBM_DECIMAL_BASE);
+                } else {
+                    rows[i].keys[slot].real = strtod(text, NULL);
+                }
             }
         }
     }
+    qsort(rows, (size_t)count, sizeof(*rows), order_row_compare);
+    /* Each permutation cycle needs one temporary, even for large bindings. */
+    size_t width = rb ? sizeof(*rb->rows) : sizeof(*bindings);
+    unsigned char *base = rb ? (unsigned char *)rb->rows : (unsigned char *)bindings;
+    unsigned char saved[sizeof(binding_t)];
+    for (int i = 0; i < count; i++) {
+        if (rows[i].source == i) {
+            continue;
+        }
+        memcpy(saved, base + (size_t)i * width, width);
+        int pos = i;
+        while (rows[pos].source != i) {
+            int next = rows[pos].source;
+            memcpy(base + (size_t)pos * width, base + (size_t)next * width, width);
+            rows[pos].source = pos;
+            pos = next;
+        }
+        memcpy(base + (size_t)pos * width, saved, width);
+        rows[pos].source = pos;
+    }
+    free(rows);
 }
 
 static void rb_apply_skip_limit(result_builder_t *rb, int skip_n, int limit) {
@@ -3493,37 +3693,111 @@ static void rb_apply_skip_limit(result_builder_t *rb, int skip_n, int limit) {
     }
 }
 
-static void rb_apply_distinct(result_builder_t *rb) {
-    if (rb->row_count <= SKIP_ONE) {
+/* Values can contain any delimiter and have arbitrarily long common prefixes.
+ * Hash the tuple by column, and compare the original values on collisions.
+ * Keys borrow stable rows or group_vals, never a projection scratch buffer. */
+typedef struct {
+    const char *const *values;
+    const cbm_node_t *vars;
+    int count;
+} cypher_tuple_t;
+
+static const char *tuple_value(cypher_tuple_t row, int i) {
+    const char *value = row.vars ? row.vars[i].name : row.values[i];
+    return value ? value : "";
+}
+
+static void distinct_value_free(char *value) {
+    free(value);
+}
+
+#define NAME distinct_values
+#define KEY_TY char *
+#define HASH_FN vt_hash_string
+#define CMPR_FN vt_cmpr_string
+#define KEY_DTOR_FN distinct_value_free
+#include "../../internal/cbm/vendored/verstable/verstable.h"
+
+static uint64_t tuple_hash(cypher_tuple_t row) {
+    uint64_t hash = (uint64_t)row.count;
+    for (int i = 0; i < row.count; i++) {
+        hash = vt_hash_integer(hash ^ vt_hash_string(tuple_value(row, i)));
+    }
+    return hash;
+}
+
+static bool tuple_equal(cypher_tuple_t a, cypher_tuple_t b) {
+    if (a.count != b.count) {
+        return false;
+    }
+    for (int i = 0; i < a.count; i++) {
+        if (strcmp(tuple_value(a, i), tuple_value(b, i)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#define NAME tuple_index
+#define KEY_TY cypher_tuple_t
+#define VAL_TY int
+#define HASH_FN tuple_hash
+#define CMPR_FN tuple_equal
+#include "../../internal/cbm/vendored/verstable/verstable.h"
+
+static int tuple_find(tuple_index *index, cypher_tuple_t key) {
+    tuple_index_itr it = tuple_index_get(index, key);
+    return tuple_index_is_end(it) ? CYP_FOUND_NONE : it.data->val;
+}
+
+static void tuple_add(tuple_index *index, cypher_tuple_t key, int position) {
+    if (tuple_index_is_end(tuple_index_insert(index, key, position))) {
+        g_cypher_execution_error = "query aborted: out of memory indexing rows";
+    }
+}
+
+/* Stable compaction for RETURN DISTINCT, UNION and WITH DISTINCT. */
+static void distinct_rows(result_builder_t *rb, binding_t *bindings, int *count) {
+    if (*count < 2) {
         return;
     }
-    int kept = SKIP_ONE;
-    for (int i = SKIP_ONE; i < rb->row_count; i++) {
-        bool dup = false;
-        for (int j = 0; j < kept && !dup; j++) {
-            bool same = true;
-            for (int c = 0; c < rb->col_count && same; c++) {
-                if (strcmp(rb->rows[i][c], rb->rows[j][c]) != 0) {
-                    same = false;
-                }
-            }
-            if (same) {
-                dup = true;
-            }
-        }
-        if (!dup) {
-            if (kept != i) {
-                rb->rows[kept] = rb->rows[i];
-            }
-            kept++;
+    tuple_index seen;
+    tuple_index_init(&seen);
+    int kept = 0;
+    for (int i = 0; i < *count; i++) {
+        cypher_tuple_t key = {0};
+        if (rb) {
+            key.values = rb->rows[i];
+            key.count = rb->col_count;
+        } else if (bindings) {
+            key.vars = bindings[i].var_nodes;
+            key.count = bindings[i].var_count;
         } else {
-            for (int c = 0; c < rb->col_count; c++) {
-                safe_str_free(&rb->rows[i][c]);
-            }
-            free(rb->rows[i]);
+            break;
         }
+        if (tuple_find(&seen, key) != CYP_FOUND_NONE) {
+            if (rb) {
+                for (int c = 0; c < rb->col_count; c++) {
+                    safe_str_free(&rb->rows[i][c]);
+                }
+                free(rb->rows[i]);
+            } else {
+                binding_free(&bindings[i]);
+            }
+            continue;
+        }
+        if (kept != i) {
+            if (rb) {
+                rb->rows[kept] = rb->rows[i];
+            } else {
+                bindings[kept] = bindings[i];
+                key.vars = bindings[kept].var_nodes;
+            }
+        }
+        tuple_add(&seen, key, kept++);
     }
-    rb->row_count = kept;
+    tuple_index_cleanup(&seen);
+    *count = kept;
 }
 
 static void rb_free(result_builder_t *rb) {
@@ -3824,7 +4098,9 @@ static const char *project_item(binding_t *b, cbm_return_item_t *item, char *fun
     if (raw && raw != func_buf && raw[0]) {
         size_t len = strlen(raw);
         if (len >= buf_sz) {
-            len = buf_sz - SKIP_ONE;
+            /* Computed fields fit in the 512-byte rotating buffers. Longer
+             * strings are backed by the binding and live through projection. */
+            return raw;
         }
         memcpy(func_buf, raw, len);
         func_buf[len] = '\0';
@@ -3840,44 +4116,38 @@ static bool is_aggregate_func(const char *func) {
             strcmp(func, "MIN") == 0 || strcmp(func, "MAX") == 0 || strcmp(func, "COLLECT") == 0);
 }
 
-/* Append `val` to a string list only if not already present — i.e. maintain a
- * set of distinct values. Used by COUNT(DISTINCT x) (#239). */
-static void distinct_list_add(char ***list, int *count, const char *val) {
-    for (int i = 0; i < *count; i++) {
-        if (strcmp((*list)[i], val) == 0) {
+/* COUNT(DISTINCT ...) owns one copy of each distinct value. Keys can be
+ * transient property buffers. Allocate the set only for aggregate columns. */
+static void distinct_value_add(distinct_values **set, const char *val) {
+    if (!*set) {
+        *set = malloc(sizeof(**set));
+        if (!*set) {
+            g_cypher_execution_error = "query aborted: out of memory creating a distinct set";
             return;
         }
+        distinct_values_init(*set);
     }
-    int idx = (*count)++;
-    *list = safe_realloc(*list, (size_t)(idx + SKIP_ONE) * sizeof(char *));
-    (*list)[idx] = heap_strdup(val);
+    if (!distinct_values_is_end(distinct_values_get(*set, (char *)val))) {
+        return;
+    }
+    char *copy = heap_strdup(val);
+    if (!copy || distinct_values_is_end(distinct_values_insert(*set, copy))) {
+        free(copy);
+        g_cypher_execution_error = "query aborted: out of memory recording a distinct value";
+    }
 }
 
-/* Sort virtual bindings by all ORDER BY keys; later keys break ties. */
-static void sort_bindings(binding_t *vbindings, int count, const cbm_return_clause_t *wc) {
-    for (int i = 0; i < count - SKIP_ONE; i++) {
-        for (int j = 0; j < count - i - SKIP_ONE; j++) {
-            int cmp = 0;
-            for (int k = 0; k < wc->order_key_count && cmp == 0; k++) {
-                const char *va = binding_get_virtual(&vbindings[j], wc->order_keys[k], NULL);
-                const char *vb2 =
-                    binding_get_virtual(&vbindings[j + SKIP_ONE], wc->order_keys[k], NULL);
-                char *ea = NULL;
-                char *eb = NULL;
-                double da = strtod(va, &ea);
-                double db = strtod(vb2, &eb);
-                cmp = (ea != va && eb != vb2) ? ((da > db) - (da < db)) : strcmp(va, vb2);
-                if (wc->order_descs[k]) {
-                    cmp = -cmp;
-                }
-            }
-            if (cmp > 0) {
-                binding_t tmp = vbindings[j];
-                vbindings[j] = vbindings[j + SKIP_ONE];
-                vbindings[j + SKIP_ONE] = tmp;
-            }
+static void distinct_value_sets_free(distinct_values **sets, int count) {
+    if (!sets) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (sets[i]) {
+            distinct_values_cleanup(sets[i]);
+            free(sets[i]);
         }
     }
+    free(sets);
 }
 
 /* Apply skip and limit to a binding array, freeing discarded entries */
@@ -3904,9 +4174,7 @@ static void bindings_skip_limit(binding_t *vbindings, int *count, int skip, int 
 
 /* Sort, skip, and limit binding array in-place */
 static void with_sort_skip_limit(const cbm_return_clause_t *wc, binding_t *vbindings, int *vcount) {
-    if (wc->order_key_count > 0) {
-        sort_bindings(vbindings, *vcount, wc);
-    }
+    order_projected_rows(NULL, vbindings, *vcount, wc);
     bindings_skip_limit(vbindings, vcount, wc->skip, wc->limit);
 }
 
@@ -3930,67 +4198,56 @@ static const char *resolve_item_alias(const cbm_return_item_t *item, char *name_
 
 /* WITH aggregation group entry */
 typedef struct {
-    char group_key[CBM_SZ_1K];
     const char **group_vals;
     double *sums;
     int *counts;
     double *mins, *maxs;
-    char ***distinct_lists;  /* per-item set of seen values for COUNT(DISTINCT) */
-    int *distinct_n;         /* per-item distinct count (#239) */
+    distinct_values **sets;
     int64_t *group_node_ids; /* per-item node id when the group var is a node (0 = not) */
 } with_agg_t;
 
-/* Build a group key from non-aggregate WITH items */
-static int with_agg_build_key(cbm_return_clause_t *wc, binding_t *b, char *key, size_t key_sz) {
-    int kl = 0;
-    for (int ci = 0; ci < wc->count; ci++) {
-        if (is_aggregate_func(wc->items[ci].func)) {
-            continue;
-        }
-        char vbuf[CBM_SZ_512];
-        const char *v = project_item(b, &wc->items[ci], vbuf, sizeof(vbuf));
-        kl += snprintf(key + kl, key_sz - (size_t)kl, "%s|", v);
-        if (kl >= (int)key_sz) {
-            kl = (int)key_sz - SKIP_ONE;
-        }
+/* Both WITH and RETURN group by the complete projection of non-aggregates.
+ * An aggregate slot is constant and cannot affect group membership. */
+static cypher_tuple_t aggregate_key(cbm_return_clause_t *clause, binding_t *b, const char **values,
+                                    char scratch[][CBM_SZ_512]) {
+    for (int ci = 0; ci < clause->count; ci++) {
+        values[ci] = is_aggregate_func(clause->items[ci].func)
+                         ? "0"
+                         : project_item(b, &clause->items[ci], scratch[ci], CBM_SZ_512);
     }
-    return kl;
+    return (cypher_tuple_t){.values = values, .count = clause->count};
 }
 
-/* Find or create an aggregation group. Returns index. */
 static int with_agg_find_or_create(with_agg_t **aggs, int *agg_cnt, int *agg_cap,
-                                   cbm_return_clause_t *wc, binding_t *b, const char *key) {
-    for (int a = 0; a < *agg_cnt; a++) {
-        if (strcmp((*aggs)[a].group_key, key) == 0) {
-            return a;
-        }
+                                   cbm_return_clause_t *wc, binding_t *b, tuple_index *groups) {
+    const char *vals[CBM_SZ_32];
+    char scratch[CBM_SZ_32][CBM_SZ_512];
+    cypher_tuple_t key = aggregate_key(wc, b, vals, scratch);
+    int existing = tuple_find(groups, key);
+    if (existing >= 0) {
+        return existing;
     }
     if (*agg_cnt >= *agg_cap) {
         *agg_cap *= PAIR_LEN;
         *aggs = safe_realloc(*aggs, *agg_cap * sizeof(with_agg_t));
     }
     int found = (*agg_cnt)++;
-    snprintf((*aggs)[found].group_key, sizeof((*aggs)[found].group_key), "%s", key);
     (*aggs)[found].group_vals = calloc(wc->count, sizeof(const char *));
     (*aggs)[found].sums = calloc(wc->count, sizeof(double));
     (*aggs)[found].counts = calloc(wc->count, sizeof(int));
     (*aggs)[found].mins = calloc(wc->count, sizeof(double));
     (*aggs)[found].maxs = calloc(wc->count, sizeof(double));
-    (*aggs)[found].distinct_lists = calloc(wc->count, sizeof(char **));
-    (*aggs)[found].distinct_n = calloc(wc->count, sizeof(int));
+    (*aggs)[found].sets = calloc(wc->count, sizeof(distinct_values *));
     (*aggs)[found].group_node_ids = calloc(wc->count, sizeof(int64_t));
     for (int ci = 0; ci < wc->count; ci++) {
         (*aggs)[found].mins[ci] = CYP_DBL_MAX;
         (*aggs)[found].maxs[ci] = -CYP_DBL_MAX;
     }
     for (int ci = 0; ci < wc->count; ci++) {
+        (*aggs)[found].group_vals[ci] = heap_strdup(vals[ci]);
         if (is_aggregate_func(wc->items[ci].func)) {
-            (*aggs)[found].group_vals[ci] = heap_strdup("0");
             continue;
         }
-        char vbuf[CBM_SZ_512];
-        const char *v = project_item(b, &wc->items[ci], vbuf, sizeof(vbuf));
-        (*aggs)[found].group_vals[ci] = heap_strdup(v);
         /* If this group item is a bare node variable, remember its id so the
          * carried virtual var can re-fetch any property (group_vals holds only
          * the name). */
@@ -4001,7 +4258,45 @@ static int with_agg_find_or_create(with_agg_t **aggs, int *agg_cnt, int *agg_cap
             }
         }
     }
+    key.values = (*aggs)[found].group_vals;
+    tuple_add(groups, key, found);
     return found;
+}
+
+/* Use the same null semantics in WITH and RETURN. COUNT(*) includes
+ * OPTIONAL MATCH fallback rows. COUNT(expr) skips unbound values, before
+ * inserting into the distinct set. Counts never need numeric conversion. */
+static void accumulate_count(const cbm_return_item_t *item, binding_t *b, int *count,
+                             distinct_values **distinct) {
+    if (!item->kase && (!item->variable || strcmp(item->variable, "*") == 0)) {
+        (*count)++;
+        return;
+    }
+    const char *value = item->kase ? eval_case_nullable(item->kase, b)
+                                   : binding_get_nullable(b, item->variable, item->property);
+    if (!value) {
+        return;
+    }
+    (*count)++;
+    if (!item->distinct) {
+        return;
+    }
+    /* A bare graph entity has identity even if another node has the same
+     * name or another edge has identical properties. Scalar WITH aliases
+     * have no entity id and continue to compare by value. */
+    char identity[CBM_SZ_32];
+    if (!item->kase && !item->property) {
+        const cbm_edge_t *edge = binding_get_edge(b, item->variable);
+        const cbm_node_t *node = edge ? NULL : binding_get(b, item->variable);
+        if (edge && edge->id > 0) {
+            snprintf(identity, sizeof(identity), "e%lld", (long long)edge->id);
+            value = identity;
+        } else if (node && node->id > 0) {
+            snprintf(identity, sizeof(identity), "n%lld", (long long)node->id);
+            value = identity;
+        }
+    }
+    distinct_value_add(distinct, value);
 }
 
 /* Accumulate aggregation values for a binding */
@@ -4010,13 +4305,14 @@ static void with_agg_accumulate(with_agg_t *agg, cbm_return_clause_t *wc, bindin
         if (!is_aggregate_func(wc->items[ci].func)) {
             continue;
         }
+        if (strcmp(wc->items[ci].func, "COUNT") == 0) {
+            accumulate_count(&wc->items[ci], b, &agg->counts[ci], &agg->sets[ci]);
+            continue;
+        }
         agg->counts[ci]++;
         const char *raw = wc->items[ci].kase ? eval_case_expr(wc->items[ci].kase, b)
                                              : binding_get_virtual(b, wc->items[ci].variable,
                                                                    wc->items[ci].property);
-        if (wc->items[ci].distinct && strcmp(wc->items[ci].func, "COUNT") == 0) {
-            distinct_list_add(&agg->distinct_lists[ci], &agg->distinct_n[ci], raw);
-        }
         double dv = strtod(raw, NULL);
         agg->sums[ci] += dv;
         if (dv < agg->mins[ci]) {
@@ -4045,8 +4341,8 @@ static void with_agg_format(const char *func, with_agg_t *agg, int ci, char *buf
 
 /* Add a virtual variable binding for one WITH item */
 static void with_add_vbinding_var(binding_t *vb, const char *alias, const char *val) {
-    cbm_node_t vn = {.name = heap_strdup(val), .qualified_name = heap_strdup(alias)};
-    if (vb->var_count < CYP_BUF_16) {
+    if (vb->var_count < CYP_MAX_VARS) {
+        cbm_node_t vn = {.name = heap_strdup(val), .qualified_name = heap_strdup(alias)};
         vb->var_names[vb->var_count] = vn.qualified_name;
         vb->var_nodes[vb->var_count] = vn;
         vb->var_count++;
@@ -4058,20 +4354,13 @@ static void with_agg_free(with_agg_t *aggs, int agg_cnt, int item_count) {
     for (int a = 0; a < agg_cnt; a++) {
         for (int ci = 0; ci < item_count; ci++) {
             safe_str_free(&aggs[a].group_vals[ci]);
-            if (aggs[a].distinct_lists && aggs[a].distinct_lists[ci]) {
-                for (int j = 0; j < aggs[a].distinct_n[ci]; j++) {
-                    free(aggs[a].distinct_lists[ci][j]);
-                }
-                free(aggs[a].distinct_lists[ci]);
-            }
         }
         free(aggs[a].group_vals);
         free(aggs[a].sums);
         free(aggs[a].counts);
         free(aggs[a].mins);
         free(aggs[a].maxs);
-        free(aggs[a].distinct_lists);
-        free(aggs[a].distinct_n);
+        distinct_value_sets_free(aggs[a].sets, item_count);
         free(aggs[a].group_node_ids);
     }
     free(aggs);
@@ -4083,13 +4372,17 @@ static void execute_with_aggregate(cbm_return_clause_t *wc, binding_t *bindings,
     int agg_cap = CBM_SZ_256;
     with_agg_t *aggs = calloc(agg_cap, sizeof(with_agg_t));
     int agg_cnt = 0;
+    tuple_index groups;
+    tuple_index_init(&groups);
 
     for (int bi = 0; bi < bind_count; bi++) {
-        char key[CBM_SZ_1K] = "";
-        with_agg_build_key(wc, &bindings[bi], key, sizeof(key));
-        int found = with_agg_find_or_create(&aggs, &agg_cnt, &agg_cap, wc, &bindings[bi], key);
+        if ((bi & CYPHER_DEADLINE_CHECK_MASK) == 0 && cypher_deadline_exceeded()) {
+            break;
+        }
+        int found = with_agg_find_or_create(&aggs, &agg_cnt, &agg_cap, wc, &bindings[bi], &groups);
         with_agg_accumulate(&aggs[found], wc, &bindings[bi]);
     }
+    tuple_index_cleanup(&groups);
 
     *vbindings = safe_realloc(*vbindings, (agg_cnt + SKIP_ONE) * sizeof(binding_t));
     if (!*vbindings) {
@@ -4107,7 +4400,8 @@ static void execute_with_aggregate(cbm_return_clause_t *wc, binding_t *bindings,
             if (is_aggregate_func(wc->items[ci].func)) {
                 char vbuf[CBM_SZ_64];
                 if (wc->items[ci].distinct && strcmp(wc->items[ci].func, "COUNT") == 0) {
-                    snprintf(vbuf, sizeof(vbuf), "%d", aggs[a].distinct_n[ci]); /* #239 */
+                    distinct_values *set = aggs[a].sets[ci];
+                    snprintf(vbuf, sizeof(vbuf), "%zu", set ? distinct_values_size(set) : 0);
                 } else {
                     with_agg_format(wc->items[ci].func, &aggs[a], ci, vbuf, sizeof(vbuf));
                 }
@@ -4161,53 +4455,6 @@ static void filter_bindings_where(const cbm_where_clause_t *where, binding_t *vb
     *vcount = kept;
 }
 
-/* Build a key from a projected vbinding's value tuple (all WITH output items),
- * used to detect duplicate rows for WITH DISTINCT (#238). */
-static void with_proj_key(cbm_return_clause_t *wc, binding_t *b, char *key, size_t key_sz) {
-    int kl = 0;
-    key[0] = '\0';
-    char name_buf[CBM_SZ_256];
-    for (int ci = 0; ci < wc->count; ci++) {
-        const char *alias = resolve_item_alias(&wc->items[ci], name_buf, sizeof(name_buf));
-        const char *v = binding_get_virtual(b, alias, NULL);
-        int w = snprintf(key + kl, (kl < (int)key_sz) ? key_sz - (size_t)kl : 0, "%s|", v ? v : "");
-        if (w > 0) {
-            kl += w;
-        }
-        if (kl >= (int)key_sz) {
-            break; /* buffer full */
-        }
-    }
-}
-
-/* Apply WITH DISTINCT: drop projected rows whose value tuple duplicates an
- * earlier one, keeping first occurrence (#238 — previously silently ignored). */
-static void with_apply_distinct(cbm_return_clause_t *wc, binding_t *vbindings, int *vcount) {
-    int kept = 0;
-    for (int i = 0; i < *vcount; i++) {
-        char key[CBM_SZ_1K];
-        with_proj_key(wc, &vbindings[i], key, sizeof(key));
-        bool dup = false;
-        for (int j = 0; j < kept; j++) {
-            char pkey[CBM_SZ_1K];
-            with_proj_key(wc, &vbindings[j], pkey, sizeof(pkey));
-            if (strcmp(key, pkey) == 0) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) {
-            binding_free(&vbindings[i]);
-        } else {
-            if (kept != i) {
-                vbindings[kept] = vbindings[i];
-            }
-            kept++;
-        }
-    }
-    *vcount = kept;
-}
-
 static void execute_with_clause(cbm_query_t *q, binding_t **bindings_ptr, int *bind_count_ptr) {
     cbm_return_clause_t *wc = q->with_clause;
     if (!wc) {
@@ -4236,7 +4483,7 @@ static void execute_with_clause(cbm_query_t *q, binding_t **bindings_ptr, int *b
     /* WITH DISTINCT: dedup projected rows (no-op for aggregation, which already
      * collapses to one row per group). */
     if (wc->distinct) {
-        with_apply_distinct(wc, vbindings, &vcount);
+        distinct_rows(NULL, vbindings, &vcount);
     }
 
     with_sort_skip_limit(wc, vbindings, &vcount);
@@ -4373,19 +4620,17 @@ static void format_agg_value(const char *func, int count, double sum, double min
 
 /* RETURN aggregation entry */
 typedef struct {
-    char group_key[CBM_SZ_1K];
     const char **group_vals;
     double *sums;
     int *counts;
     double *mins, *maxs;
     char ***collect_lists;
     int *collect_counts;
+    distinct_values **sets;
 } ret_agg_entry_t;
 
 /* Initialize a new RETURN aggregation group */
-static void ret_agg_init_group(ret_agg_entry_t *entry, const char *key, int item_count,
-                               const char **vals) {
-    snprintf(entry->group_key, sizeof(entry->group_key), "%s", key);
+static void ret_agg_init_group(ret_agg_entry_t *entry, int item_count, const char **vals) {
     entry->group_vals = calloc(item_count, sizeof(const char *));
     entry->sums = calloc(item_count, sizeof(double));
     entry->counts = calloc(item_count, sizeof(int));
@@ -4393,6 +4638,7 @@ static void ret_agg_init_group(ret_agg_entry_t *entry, const char *key, int item
     entry->maxs = malloc(item_count * sizeof(double));
     entry->collect_lists = calloc(item_count, sizeof(char **));
     entry->collect_counts = calloc(item_count, sizeof(int));
+    entry->sets = calloc(item_count, sizeof(distinct_values *));
     for (int ci = 0; ci < item_count; ci++) {
         entry->mins[ci] = CYP_DBL_MAX;
         entry->maxs[ci] = -CYP_DBL_MAX;
@@ -4404,6 +4650,10 @@ static void ret_agg_init_group(ret_agg_entry_t *entry, const char *key, int item
 static void ret_agg_accumulate(ret_agg_entry_t *entry, cbm_return_clause_t *ret, binding_t *b) {
     for (int ci = 0; ci < ret->count; ci++) {
         if (!is_aggregate_func(ret->items[ci].func)) {
+            continue;
+        }
+        if (strcmp(ret->items[ci].func, "COUNT") == 0) {
+            accumulate_count(&ret->items[ci], b, &entry->counts[ci], &entry->sets[ci]);
             continue;
         }
         entry->counts[ci]++;
@@ -4420,12 +4670,12 @@ static void ret_agg_accumulate(ret_agg_entry_t *entry, cbm_return_clause_t *ret,
         }
         if (strcmp(ret->items[ci].func, "COLLECT") == 0) {
             int idx = entry->collect_counts[ci]++;
-            entry->collect_lists[ci] =
-                safe_realloc(entry->collect_lists[ci], (idx + SKIP_ONE) * sizeof(char *));
+            if (idx == 0 || (idx & (idx - 1)) == 0) {
+                size_t capacity = idx ? (size_t)idx * 2 : 1;
+                entry->collect_lists[ci] =
+                    safe_realloc(entry->collect_lists[ci], capacity * sizeof(char *));
+            }
             entry->collect_lists[ci][idx] = heap_strdup(raw);
-        } else if (ret->items[ci].distinct && strcmp(ret->items[ci].func, "COUNT") == 0) {
-            /* COUNT(DISTINCT x): track unique values; emit the set size (#239). */
-            distinct_list_add(&entry->collect_lists[ci], &entry->collect_counts[ci], raw);
         }
     }
 }
@@ -4447,33 +4697,9 @@ static void ret_agg_free(ret_agg_entry_t *aggs, int agg_count, int item_count) {
         free(aggs[a].maxs);
         free(aggs[a].collect_lists);
         free(aggs[a].collect_counts);
+        distinct_value_sets_free(aggs[a].sets, item_count);
     }
     free(aggs);
-}
-
-/* Execute RETURN with aggregation */
-/* Build group key and projected values for one binding */
-static void ret_agg_build_key(cbm_return_clause_t *ret, binding_t *b, char *key, size_t key_sz,
-                              const char **vals, char valbufs[][CBM_SZ_512]) {
-    int klen = 0;
-    for (int ci = 0; ci < ret->count; ci++) {
-        if (is_aggregate_func(ret->items[ci].func)) {
-            vals[ci] = "0";
-            continue;
-        }
-        /* project_item may return its own scratch (stable static or a per-column
-         * buffer it copied into); persist the value in the caller-owned valbufs
-         * so vals[] survives until ret_agg_init_group strdup's it. */
-        const char *v = project_item(b, &ret->items[ci], valbufs[ci], CBM_SZ_512);
-        if (v != valbufs[ci]) {
-            snprintf(valbufs[ci], CBM_SZ_512, "%s", v ? v : "");
-        }
-        vals[ci] = valbufs[ci];
-        klen += snprintf(key + klen, key_sz - (size_t)klen, "%s|", vals[ci]);
-        if (klen >= (int)key_sz) {
-            klen = (int)key_sz - SKIP_ONE;
-        }
-    }
 }
 
 /* Emit one aggregated row into the result builder */
@@ -4487,7 +4713,8 @@ static void ret_agg_emit_row(cbm_return_clause_t *ret, ret_agg_entry_t *agg, res
         }
         if (ret->items[ci].distinct && strcmp(ret->items[ci].func, "COUNT") == 0) {
             /* COUNT(DISTINCT x) — number of unique values accumulated (#239). */
-            snprintf(bufs[ci], sizeof(bufs[ci]), "%d", agg->collect_counts[ci]);
+            distinct_values *set = agg->sets[ci];
+            snprintf(bufs[ci], sizeof(bufs[ci]), "%zu", set ? distinct_values_size(set) : 0);
             row[ci] = bufs[ci];
             continue;
         }
@@ -4532,35 +4759,30 @@ static void execute_return_agg(cbm_return_clause_t *ret, binding_t *bindings, in
     int agg_cap = CBM_SZ_256;
     ret_agg_entry_t *aggs = calloc(agg_cap, sizeof(ret_agg_entry_t));
     int agg_count = 0;
+    tuple_index groups;
+    tuple_index_init(&groups);
 
     for (int bi = 0; bi < bind_count; bi++) {
-        /* #601: grouping is O(bindings x groups) — the dominant cost on a
-         * whole-graph GROUP BY. Abort if we blow the wall-clock budget. */
         if ((bi & CYPHER_DEADLINE_CHECK_MASK) == 0 && cypher_deadline_exceeded()) {
             break;
         }
-        char key[CBM_SZ_1K] = "";
         const char *vals[CBM_SZ_32];
         char valbufs[CBM_SZ_32][CBM_SZ_512];
-        ret_agg_build_key(ret, &bindings[bi], key, sizeof(key), vals, valbufs);
-
-        int found = CYP_FOUND_NONE;
-        for (int a = 0; a < agg_count; a++) {
-            if (strcmp(aggs[a].group_key, key) == 0) {
-                found = a;
-                break;
-            }
-        }
+        cypher_tuple_t key = aggregate_key(ret, &bindings[bi], vals, valbufs);
+        int found = tuple_find(&groups, key);
         if (found < 0) {
             if (agg_count >= agg_cap) {
                 agg_cap *= PAIR_LEN;
                 aggs = safe_realloc(aggs, agg_cap * sizeof(ret_agg_entry_t));
             }
             found = agg_count++;
-            ret_agg_init_group(&aggs[found], key, ret->count, vals);
+            ret_agg_init_group(&aggs[found], ret->count, vals);
+            key.values = aggs[found].group_vals;
+            tuple_add(&groups, key, found);
         }
         ret_agg_accumulate(&aggs[found], ret, &bindings[bi]);
     }
+    tuple_index_cleanup(&groups);
 
     for (int a = 0; a < agg_count; a++) {
         ret_agg_emit_row(ret, &aggs[a], rb);
@@ -4604,11 +4826,7 @@ static void build_return_columns(result_builder_t *rb, cbm_return_clause_t *ret)
 /* Execute simple (non-aggregate) RETURN projection */
 static void execute_return_simple(cbm_return_clause_t *ret, binding_t *bindings, int bind_count,
                                   int max_rows, result_builder_t *rb) {
-    int proj_cap = max_rows;
-    if (ret->limit > 0 && !ret->distinct && ret->order_key_count == 0 && ret->skip <= 0) {
-        proj_cap = ret->limit;
-    }
-    for (int bi = 0; bi < bind_count && rb->row_count < proj_cap; bi++) {
+    for (int bi = 0; bi < bind_count && rb->row_count < max_rows; bi++) {
         const char *vals[CBM_SZ_32];
         char func_bufs[CBM_SZ_32][CBM_SZ_512];
         for (int ci = 0; ci < ret->count; ci++) {
@@ -4727,135 +4945,58 @@ static int cross_join_nodes(binding_t **bindings, int *bind_count, cbm_node_t *e
 static void cross_join_with_rels(cbm_store_t *store, cbm_pattern_t *patn, binding_t **bindings,
                                  int *bind_count, cbm_node_t *extra_nodes, int extra_count,
                                  const char *nvar, bool opt) {
-    /* size_t arithmetic: bind_count * extra_count can exceed INT_MAX on large
-     * graphs (e.g. an unbound `c` scanned against ~29 K `f` bindings), wrapping
-     * the int product negative and yielding a tiny/garbage malloc → heap OOB
-     * write → SIGSEGV/SIGABRT (#627). */
-    size_t alloc_n = (size_t)*bind_count * (size_t)extra_count * (size_t)CYP_GROWTH_10 + SKIP_ONE;
-    binding_t *new_bindings = malloc(alloc_n * sizeof(binding_t));
-    if (!new_bindings) {
-        return; /* OOM: leave existing bindings untouched rather than corrupt */
-    }
-    int new_count = 0;
-    for (int bi = 0; bi < *bind_count; bi++) {
-        for (int ni = 0; ni < extra_count; ni++) {
-            binding_t nb = {0};
-            binding_copy(&nb, &(*bindings)[bi]);
-            binding_set(&nb, nvar, &extra_nodes[ni]);
-            binding_t *tmp = malloc(PAIR_LEN * sizeof(binding_t));
-            tmp[0] = nb;
+    binding_batch_t result = {0};
+    for (int bi = 0; bi < *bind_count && !g_cypher_execution_error; bi++) {
+        if (cypher_deadline_exceeded()) {
+            break;
+        }
+        for (int ni = 0; ni < extra_count && !g_cypher_execution_error; ni++) {
+            if ((ni & CYPHER_DEADLINE_CHECK_MASK) == 0 && cypher_deadline_exceeded()) {
+                break;
+            }
+            binding_t *tmp = calloc(1, sizeof(*tmp));
+            if (!tmp) {
+                g_cypher_execution_error = "query aborted: out of memory joining patterns";
+                break;
+            }
+            binding_copy(tmp, &(*bindings)[bi]);
+            binding_set(tmp, nvar, &extra_nodes[ni]);
             int tc = SKIP_ONE;
             int tcap = SKIP_ONE;
             const char *tv = nvar;
             expand_pattern_rels(store, patn, &tmp, &tc, &tcap, &tv, opt);
             for (int ti = 0; ti < tc; ti++) {
-                new_bindings[new_count++] = tmp[ti];
+                batch_append(&result, &tmp[ti]);
             }
             free(tmp);
         }
         if (opt && extra_count == 0) {
             binding_t nb = {0};
             binding_copy(&nb, &(*bindings)[bi]);
-            new_bindings[new_count++] = nb;
+            batch_append(&result, &nb);
         }
     }
     for (int bi = 0; bi < *bind_count; bi++) {
         binding_free(&(*bindings)[bi]);
     }
     free(*bindings);
-    *bindings = new_bindings;
-    *bind_count = new_count;
+    *bindings = result.rows;
+    *bind_count = result.count;
 }
 
-/* Drive a single-relationship additional pattern from its ALREADY-BOUND
- * terminal node, binding the unbound START var to the edge's other endpoint.
- *
- * Handles `OPTIONAL MATCH (c)-[:CALLS]->(f)` where `f` is bound from an earlier
- * MATCH and `c` is new: scanning every node for `c` and cross-joining (a) risks
- * an int-overflow OOB write on large graphs and (b) leaves `c` bound to an
- * arbitrary node so a later `WHERE c IS NULL` wrongly drops every row (#627).
- * Instead we scan only the bound terminal's edges and bind `c` to real
- * neighbours; with OPTIONAL we keep the row with `c` unbound when there are
- * none — the correct dead-code semantics. */
-static void expand_from_bound_terminal(cbm_store_t *store, cbm_pattern_t *patn,
-                                       binding_t **bindings, int *bind_count, const char *start_var,
-                                       bool opt) {
-    cbm_rel_pattern_t *rel = &patn->rels[0];
-    const cbm_node_pattern_t *start_node = &patn->nodes[0];
-    /* The relationship is written start-[r]->terminal. To enumerate the start
-     * nodes reachable from the bound terminal we invert the stored direction. */
-    bool rel_inbound = rel->direction && strcmp(rel->direction, "inbound") == 0;
-    bool scan_targets =
-        !rel_inbound; /* (start)->(term): start = edge source = scan term's inbound */
-
-    size_t alloc_n = (size_t)*bind_count * (size_t)CYP_GROWTH_10 + SKIP_ONE;
-    binding_t *new_bindings = malloc(alloc_n * sizeof(binding_t));
-    if (!new_bindings) {
-        return;
+/* Drive the additional MATCH from its bound terminal (#627). Reversing the
+ * borrowed pattern lets the ordinary expander handle multi-hop ranges,
+ * anonymous variables, property filters and OPTIONAL fallback consistently. */
+static void expand_from_bound_terminal(cbm_store_t *store, cbm_pattern_t *pat, binding_t **bindings,
+                                       int *bind_count, const int *bind_cap, bool opt) {
+    cbm_rel_pattern_t rel = pat->rels[0];
+    if (rel.direction && strcmp(rel.direction, "any") != 0) {
+        rel.direction = strcmp(rel.direction, "inbound") == 0 ? "outbound" : "inbound";
     }
-    int new_count = 0;
-    int max_new = (int)alloc_n;
-
-    for (int bi = 0; bi < *bind_count && new_count < max_new; bi++) {
-        binding_t *b = &(*bindings)[bi];
-        cbm_node_t *term = binding_get(b, patn->nodes[1].variable ? patn->nodes[1].variable : "");
-        int match_count = 0;
-        if (term) {
-            for (int ti = 0;
-                 ti < (rel->type_count > 0 ? rel->type_count : 1) && new_count < max_new; ti++) {
-                cbm_edge_t *edges = NULL;
-                int edge_count = 0;
-                if (rel->type_count > 0) {
-                    if (scan_targets) {
-                        cbm_store_find_edges_by_target_type(store, term->id, rel->types[ti], &edges,
-                                                            &edge_count);
-                    } else {
-                        cbm_store_find_edges_by_source_type(store, term->id, rel->types[ti], &edges,
-                                                            &edge_count);
-                    }
-                } else if (scan_targets) {
-                    cbm_store_find_edges_by_target(store, term->id, &edges, &edge_count);
-                } else {
-                    cbm_store_find_edges_by_source(store, term->id, &edges, &edge_count);
-                }
-                for (int ei = 0; ei < edge_count && new_count < max_new; ei++) {
-                    int64_t sid = scan_targets ? edges[ei].source_id : edges[ei].target_id;
-                    cbm_node_t found = {0};
-                    if (cbm_store_find_node_by_id(store, sid, &found) != CBM_STORE_OK) {
-                        continue;
-                    }
-                    if (start_node->label && !label_alt_matches(found.label, start_node->label)) {
-                        node_fields_free(&found);
-                        continue;
-                    }
-                    binding_t nb = {0};
-                    binding_copy(&nb, b);
-                    binding_set(&nb, start_var, &found);
-                    if (rel->variable) {
-                        binding_set_edge(&nb, rel->variable, &edges[ei]);
-                    }
-                    node_fields_free(&found);
-                    new_bindings[new_count++] = nb;
-                    match_count++;
-                }
-                cbm_store_free_edges(edges, edge_count);
-            }
-        }
-        if (opt && match_count == 0 && new_count < max_new) {
-            /* No matching neighbour: keep the row with start_var left UNBOUND so
-             * `WHERE <start> IS NULL` correctly identifies the no-edge case. */
-            binding_t nb = {0};
-            binding_copy(&nb, b);
-            new_bindings[new_count++] = nb;
-        }
-    }
-
-    for (int bi = 0; bi < *bind_count; bi++) {
-        binding_free(&(*bindings)[bi]);
-    }
-    free(*bindings);
-    *bindings = new_bindings;
-    *bind_count = new_count;
+    cbm_node_pattern_t nodes[] = {pat->nodes[1], pat->nodes[0]};
+    cbm_pattern_t reversed = {.nodes = nodes, .node_count = 2, .rels = &rel, .rel_count = 1};
+    const char *source = nodes[0].variable;
+    expand_pattern_rels(store, &reversed, bindings, bind_count, bind_cap, &source, opt);
 }
 
 /* Expand additional MATCH patterns (pi >= 1) */
@@ -4882,7 +5023,7 @@ static int expand_additional_patterns(cbm_store_t *store, cbm_query_t *q, const 
             const char *term_var = patn->nodes[1].variable;
             bool term_bound = term_var && binding_get(&(*bindings)[0], term_var) != NULL;
             if (term_bound) {
-                expand_from_bound_terminal(store, patn, bindings, bind_count, nvar, opt);
+                expand_from_bound_terminal(store, patn, bindings, bind_count, bind_cap, opt);
                 continue;
             }
         }
@@ -4916,22 +5057,26 @@ static void execute_return_clause(cbm_query_t *q, cbm_return_clause_t *ret, bind
         }
     }
 
+    /* Apply the output limit after global ordering, deduplication and skip.
+     * An explicit LIMIT overrides the caller's default page size. */
+    int limit = ret->limit >= 0 ? ret->limit : max_rows;
+    int project_count = ret->distinct || ret->order_key_count || ret->skip > 0 ? bind_count : limit;
     if (ret->star) {
-        execute_return_star(q, bindings, bind_count, max_rows, rb);
+        execute_return_star(q, bindings, bind_count, project_count, rb);
     } else {
         build_return_columns(rb, ret);
         if (has_agg) {
             execute_return_agg(ret, bindings, bind_count, rb);
         } else {
-            execute_return_simple(ret, bindings, bind_count, max_rows, rb);
+            execute_return_simple(ret, bindings, bind_count, project_count, rb);
         }
     }
 
     if (ret->distinct) {
-        rb_apply_distinct(rb);
+        distinct_rows(rb, NULL, &rb->row_count);
     }
-    rb_apply_order_by(rb, ret);
-    rb_apply_skip_limit(rb, ret->skip, ret->limit >= 0 ? ret->limit : max_rows);
+    order_projected_rows(rb, NULL, rb->row_count, ret);
+    rb_apply_skip_limit(rb, ret->skip, limit);
 }
 
 static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *project, int max_rows,
@@ -4945,7 +5090,11 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
 
     /* Build initial bindings with early WHERE */
     int bind_cap = scan_count > max_rows ? scan_count : (max_rows > 0 ? max_rows : SKIP_ONE);
-    binding_t *bindings = malloc((bind_cap + SKIP_ONE) * sizeof(binding_t));
+    binding_t *bindings = calloc((size_t)scan_count + 1, sizeof(*bindings));
+    if (!bindings) {
+        cbm_store_free_nodes(scanned, scan_count);
+        return CBM_NOT_FOUND;
+    }
     int bind_count = 0;
     const char *var_name = pat0->nodes[0].variable ? pat0->nodes[0].variable : "_n0";
 
@@ -5009,6 +5158,8 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
                        cbm_cypher_result_t *out) {
     memset(out, 0, sizeof(*out));
     g_cypher_depth_clamped = 0;
+    g_cypher_execution_error = NULL;
+    g_cypher_traversal_truncated = false;
     cypher_deadline_arm(); /* #601: start the wall-clock budget for this query */
     if (max_rows <= 0) {
         max_rows = CYPHER_RESULT_CEILING;
@@ -5030,8 +5181,8 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     }
 
     /* UNION chain */
-    cbm_query_t *uq = q->union_next;
-    while (uq) {
+    for (cbm_query_t *part = q; part->union_next; part = part->union_next) {
+        cbm_query_t *uq = part->union_next;
         result_builder_t rb2 = {0};
         if (execute_single(store, uq, project, max_rows, &rb2) < 0) {
             rb_free(&rb);
@@ -5041,18 +5192,23 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
                 heap_strdup("query aborted: out of memory or an allocation limit was reached");
             return CBM_NOT_FOUND;
         }
-        /* Concatenate rows from rb2 into rb */
+        /* rb_add_row reads rb.col_count fields from every source row. */
+        if (rb2.col_count != rb.col_count) {
+            rb_free(&rb);
+            rb_free(&rb2);
+            cbm_query_free(q);
+            out->error = heap_strdup("UNION branches must return the same number of columns");
+            return CBM_NOT_FOUND;
+        }
         for (int i = 0; i < rb2.row_count; i++) {
             rb_add_row(&rb, rb2.rows[i]);
         }
         rb_free(&rb2);
-
-        uq = uq->union_next;
-    }
-
-    /* UNION (not ALL) deduplication */
-    if (q->union_next && !q->union_all) {
-        rb_apply_distinct(&rb);
+        /* UNION and UNION ALL associate left to right. Do not deduplicate
+         * rows introduced by a later UNION ALL. */
+        if (!part->union_all && (!uq->union_next || uq->union_all)) {
+            distinct_rows(&rb, NULL, &rb.row_count);
+        }
     }
 
     /* #601: abort a runaway query that blew the wall-clock budget before it can
@@ -5064,6 +5220,13 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
             heap_strdup("query exceeded the execution time limit — narrow the pattern with a WHERE "
                         "filter, use a directed MATCH instead of an unbounded OPTIONAL MATCH, or "
                         "add LIMIT");
+        return CBM_NOT_FOUND;
+    }
+
+    if (g_cypher_execution_error) {
+        rb_free(&rb);
+        cbm_query_free(q);
+        out->error = heap_strdup(g_cypher_execution_error);
         return CBM_NOT_FOUND;
     }
 
@@ -5079,12 +5242,29 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     out->col_count = rb.col_count;
     out->rows = rb.rows;
     out->row_count = rb.row_count;
+    char wbuf[CBM_SZ_512] = {0};
     if (g_cypher_depth_clamped > 0) {
-        char wbuf[CBM_SZ_256];
         snprintf(wbuf, sizeof(wbuf),
                  "variable-length hop range clamped to the engine ceiling (%d) — an empty "
-                 "result may mean \"clamped\", not \"no such path\"",
-                 g_cypher_depth_clamped);
+                 "result may mean \"clamped\", not \"no such path\"%s",
+                 g_cypher_depth_clamped,
+                 g_cypher_traversal_truncated ? ". Traversal results also truncated" : "");
+    } else if (g_cypher_traversal_truncated) {
+        snprintf(wbuf, sizeof(wbuf), "variable-length traversal truncated at %d nodes per source",
+                 CYPHER_TRAVERSAL_LIMIT);
+    }
+
+    for (const cbm_query_t *part = q; part; part = part->union_next) {
+        if (part->invalid_regex) {
+            size_t used = strlen(wbuf);
+            snprintf(wbuf + used, sizeof(wbuf) - used,
+                     "%sInvalid =~ regex \"%s\": cannot compile as POSIX ERE. "
+                     "The comparison evaluates to false before NOT.",
+                     used ? ". " : "", part->invalid_regex);
+            break;
+        }
+    }
+    if (wbuf[0]) {
         out->warning = heap_strdup(wbuf);
     }
 

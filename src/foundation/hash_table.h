@@ -30,6 +30,9 @@ void cbm_ht_free(CBMHashTable *ht);
 /* Insert or update. Returns previous value (NULL if new key). */
 void *cbm_ht_set(CBMHashTable *ht, const char *key, void *value);
 
+/* Set without fetching the previous value. Reports allocation failure. */
+bool cbm_ht_set_checked(CBMHashTable *ht, const char *key, void *value);
+
 /* Lookup. Returns NULL if not found. */
 void *cbm_ht_get(const CBMHashTable *ht, const char *key);
 

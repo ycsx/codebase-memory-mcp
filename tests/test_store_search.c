@@ -7,6 +7,7 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include <store/store.h>
+#include <sqlite3.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -757,7 +758,165 @@ TEST(store_bfs_cross_service) {
     PASS();
 }
 
-/* ── BFS depth-limited chain ───────────────────────────────────── */
+/* ── BFS limits, cycles, multi-source traversal and error handling ── */
+
+TEST(store_bfs_large_induced_subgraph) {
+    /* A decimal list of these IDs used to overflow two fixed SQL buffers.
+     * Also keep the edge between two leaves at the depth boundary. */
+    enum { LEAVES = 1200 };
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    cbm_node_t node = {
+        .project = "test", .label = "Function", .name = "root", .qualified_name = "test.root"};
+    int64_t root = cbm_store_upsert_node(s, &node);
+    int64_t first = 0, last = 0;
+    for (int i = 0; i < LEAVES; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "test.leaf%d", i);
+        node.qualified_name = name;
+        node.name = name;
+        last = cbm_store_upsert_node(s, &node);
+        ASSERT_GT(last, 0);
+        if (i == 0) {
+            first = last;
+        }
+        cbm_edge_t edge = {
+            .project = "test", .source_id = root, .target_id = last, .type = "CALLS"};
+        ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    }
+    cbm_edge_t extra = {.project = "test", .source_id = first, .target_id = last, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &extra), 0);
+    cbm_traverse_result_t tr = {0};
+    ASSERT_EQ(cbm_store_bfs(s, root, "outbound", NULL, 0, 1, LEAVES, &tr), CBM_STORE_OK);
+    ASSERT_EQ(tr.visited_count, LEAVES);
+    ASSERT_EQ(tr.edge_count, LEAVES + 1);
+    cbm_store_traverse_free(&tr);
+    cbm_store_close(s);
+    PASS();
+}
+
+static int bfs_step_budget(void *remaining) {
+    return --*(int *)remaining <= 0;
+}
+
+TEST(store_bfs_cycle_work_independent_of_depth) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    cbm_edge_t back = {
+        .project = "test", .source_id = ids[1], .target_id = ids[0], .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &back), 0);
+    /* Allow generous VM work for two nodes. A (node, hop) recursive CTE
+     * would exhaust this before reaching the requested depth. */
+    int remaining = 100;
+    sqlite3_progress_handler(cbm_store_get_db(s), 1000, bfs_step_budget, &remaining);
+    cbm_traverse_result_t tr = {0};
+    int rc = cbm_store_bfs(s, ids[0], "inbound", NULL, 0, 100000, 10, &tr);
+    sqlite3_progress_handler(cbm_store_get_db(s), 0, NULL, NULL);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(tr.visited_count, 2);
+    ASSERT_EQ(tr.visited[0].node.id, ids[1]);
+    ASSERT_EQ(tr.visited[0].hop, 1);
+    ASSERT_EQ(tr.visited[1].node.id, ids[0]);
+    ASSERT_EQ(tr.visited[1].hop, 2);
+    ASSERT_EQ(tr.edge_count, 2);
+    cbm_store_traverse_free(&tr);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_bfs_multi_source_shortest_paths_and_limits) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    const char *names[] = {"a", "b", "mid", "shared", "far"};
+    cbm_node_t nodes[5] = {0};
+    for (int i = 0; i < 5; i++) {
+        nodes[i] = (cbm_node_t){
+            .project = "test", .label = "Function", .name = names[i], .qualified_name = names[i]};
+        nodes[i].id = cbm_store_upsert_node(s, &nodes[i]);
+        ASSERT_GT(nodes[i].id, 0);
+    }
+    /* shared is two hops from a, one from b. Root links, a back edge,
+     * duplicates and longer paths must not consume the result budget. */
+    const int pairs[][2] = {{0, 1}, {0, 2}, {2, 3}, {1, 3}, {3, 0}, {3, 4}};
+    for (int i = 0; i < 6; i++) {
+        cbm_edge_t edge = {.project = "test",
+                           .source_id = nodes[pairs[i][0]].id,
+                           .target_id = nodes[pairs[i][1]].id,
+                           .type = "CALLS",
+                           .properties_json = "{\"confidence\":0.75}"};
+        ASSERT_GT(cbm_store_insert_edge(s, &edge), 0);
+    }
+    cbm_node_t roots[] = {nodes[0], nodes[1], nodes[0]};
+    cbm_bfs_options_t opts = {.direction = "outbound",
+                              .max_depth = 3,
+                              .max_results = 2,
+                              .exclude_roots = true,
+                              .edges = CBM_BFS_TREE};
+    cbm_traverse_result_t tr = {0};
+    ASSERT_EQ(cbm_store_traverse(s, roots, 3, &opts, &tr), CBM_STORE_OK);
+    ASSERT_TRUE(tr.truncated);
+    ASSERT_EQ(tr.visited_count, 2);
+    ASSERT_EQ(tr.edge_count, 2);
+    ASSERT_EQ(tr.visited[0].node.id, nodes[2].id);
+    ASSERT_EQ(tr.visited[1].node.id, nodes[3].id);
+    ASSERT_EQ(tr.visited[1].hop, 1);
+    ASSERT_EQ(tr.visited[1].root_index, 1);
+    ASSERT_EQ(tr.edges[1].source_id, nodes[1].id);
+    ASSERT_EQ(tr.edges[1].target_id, nodes[3].id);
+    ASSERT_TRUE(tr.edges[1].confidence == 0.75);
+    cbm_store_traverse_free(&tr);
+
+    opts.max_results = 3;
+    opts.edges = CBM_BFS_NODES;
+    ASSERT_EQ(cbm_store_traverse(s, roots, 3, &opts, &tr), CBM_STORE_OK);
+    ASSERT_FALSE(tr.truncated);
+    ASSERT_EQ(tr.visited_count, 3);
+    ASSERT_EQ(tr.visited[2].hop, 2);
+    ASSERT_EQ(tr.visited[2].root_index, 1);
+    ASSERT_NULL(tr.edges);
+    cbm_store_traverse_free(&tr);
+
+    opts.edges = CBM_BFS_INDUCED;
+    opts.max_edges = 3;
+    ASSERT_EQ(cbm_store_traverse(s, roots, 3, &opts, &tr), CBM_STORE_OK);
+    ASSERT_TRUE(tr.truncated);
+    ASSERT_EQ(tr.edge_count, 3);
+    ASSERT_EQ(tr.edges[2].source_id, nodes[3].id);
+    ASSERT_EQ(tr.edges[2].target_id, nodes[4].id);
+    cbm_store_traverse_free(&tr);
+
+    /* A caller's existing transaction is not owned by the traversal. */
+    ASSERT_EQ(cbm_store_begin(s), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_traverse(s, roots, 3, &opts, &tr), CBM_STORE_OK);
+    ASSERT_FALSE(sqlite3_get_autocommit(cbm_store_get_db(s)));
+    cbm_store_traverse_free(&tr);
+    ASSERT_EQ(cbm_store_rollback(s), CBM_STORE_OK);
+    ASSERT_TRUE(sqlite3_get_autocommit(cbm_store_get_db(s)));
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_bfs_error_does_not_return_partial_results) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    cbm_traverse_result_t tr = {0};
+    int remaining = 1;
+    sqlite3_progress_handler(cbm_store_get_db(s), 1, bfs_step_budget, &remaining);
+    int rc = cbm_store_bfs(s, ids[0], "outbound", NULL, 0, 1, 10, &tr);
+    sqlite3_progress_handler(cbm_store_get_db(s), 0, NULL, NULL);
+    ASSERT_EQ(rc, CBM_STORE_ERR);
+    ASSERT_NULL(tr.visited);
+    ASSERT_NULL(tr.edges);
+    ASSERT_NULL(tr.root.name);
+    ASSERT_TRUE(sqlite3_get_autocommit(cbm_store_get_db(s)));
+    ASSERT_EQ(cbm_store_bfs(s, ids[0], "outbound", NULL, 0, 1, 10, &tr), CBM_STORE_OK);
+    ASSERT_EQ(tr.visited_count, 1);
+    cbm_store_traverse_free(&tr);
+    cbm_store_close(s);
+    PASS();
+}
 
 TEST(store_bfs_depth_chain) {
     cbm_store_t *s = cbm_store_open_memory();
@@ -1499,6 +1658,10 @@ SUITE(store_search) {
     RUN_TEST(store_bfs_inbound);
     RUN_TEST(store_bfs_cross_service);
     RUN_TEST(store_bfs_depth_chain);
+    RUN_TEST(store_bfs_large_induced_subgraph);
+    RUN_TEST(store_bfs_cycle_work_independent_of_depth);
+    RUN_TEST(store_bfs_multi_source_shortest_paths_and_limits);
+    RUN_TEST(store_bfs_error_does_not_return_partial_results);
     RUN_TEST(store_transaction_commit);
     RUN_TEST(store_transaction_rollback);
     RUN_TEST(store_bulk_write_mode);

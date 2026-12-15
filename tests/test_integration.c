@@ -14,6 +14,7 @@
 #include <store/store.h>
 #include <pipeline/pipeline.h>
 #include <foundation/log.h>
+#include <foundation/platform.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -30,9 +31,16 @@ static char *g_project = NULL;
 
 /* Create source files in temp directory */
 static int create_test_project(void) {
-    snprintf(g_tmpdir, sizeof(g_tmpdir), "/tmp/cbm_integ_XXXXXX");
-    if (!cbm_mkdtemp(g_tmpdir))
+    int n = snprintf(g_tmpdir, sizeof(g_tmpdir), "%s/cbm_integ_XXXXXX", cbm_tmpdir());
+    if (n < 0 || n >= (int)sizeof(g_tmpdir)) {
+        g_tmpdir[0] = '\0';
         return -1;
+    }
+    cbm_normalize_path_sep(g_tmpdir);
+    if (!cbm_mkdtemp(g_tmpdir)) {
+        g_tmpdir[0] = '\0';
+        return -1;
+    }
 
     char path[512];
     FILE *f;
@@ -105,16 +113,13 @@ static int integration_setup(void) {
     if (!g_project)
         return -1;
 
-    /* Build db path for direct store queries (pipeline writes here) */
-    const char *home = getenv("HOME");
-    if (!home)
-        home = "/tmp";
-    snprintf(g_dbpath, sizeof(g_dbpath), "%s/.cache/codebase-memory-mcp/%s.db", home, g_project);
-
-    /* Ensure cache dir exists */
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/codebase-memory-mcp", home);
-    cbm_mkdir(cache_dir);
+    /* Use the same cache override as the pipeline, including for cleanup. */
+    const char *cache_dir = cbm_resolve_cache_dir();
+    int n = cache_dir ? snprintf(g_dbpath, sizeof(g_dbpath), "%s/%s.db", cache_dir, g_project) : -1;
+    if (n < 0 || n >= (int)sizeof(g_dbpath)) {
+        g_dbpath[0] = '\0';
+        return -1;
+    }
 
     /* Remove stale db from previous test runs */
     unlink(g_dbpath);
@@ -122,7 +127,7 @@ static int integration_setup(void) {
     /* Create MCP server, then index through it (production flow):
      *   1. Server starts with in-memory store
      *   2. index_repository closes in-memory store
-     *   3. Pipeline runs → dumps to ~/.cache/.../<project>.db
+     *   3. Pipeline runs → dumps to the configured cache directory
      *   4. Server reopens from that db
      * This exercises the exact same path as real usage. */
     g_srv = cbm_mcp_server_new(NULL);
@@ -151,9 +156,12 @@ static void integration_teardown(void) {
     g_project = NULL;
 
     /* Clean up temp project */
-    th_rmtree(g_tmpdir);
+    if (g_tmpdir[0])
+        th_rmtree(g_tmpdir);
 
     /* Clean up cache db */
+    if (!g_dbpath[0])
+        return;
     unlink(g_dbpath);
     char wal[520], shm[520];
     snprintf(wal, sizeof(wal), "%s-wal", g_dbpath);
@@ -590,7 +598,9 @@ TEST(integ_store_bfs_traversal) {
  * RED until the index response reports excluded subtrees. Self-contained. */
 TEST(index_reports_excluded_subtrees_issue411) {
     char tmp[256];
-    snprintf(tmp, sizeof(tmp), "/tmp/cbm_excl_XXXXXX");
+    int len = snprintf(tmp, sizeof(tmp), "%s/cbm_excl_XXXXXX", cbm_tmpdir());
+    ASSERT_TRUE(len >= 0 && len < (int)sizeof(tmp));
+    cbm_normalize_path_sep(tmp);
     ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
 
     char path[512];
@@ -602,7 +612,7 @@ TEST(index_reports_excluded_subtrees_issue411) {
     fclose(f);
     /* ... and a node_modules subtree that is excluded in EVERY mode. */
     snprintf(path, sizeof(path), "%s/node_modules", tmp);
-    cbm_mkdir_p(path, 0755);
+    ASSERT_EQ(cbm_mkdir(path), 0);
     snprintf(path, sizeof(path), "%s/node_modules/dep.js", tmp);
     f = fopen(path, "wb");
     ASSERT_NOT_NULL(f);
@@ -621,6 +631,12 @@ TEST(index_reports_excluded_subtrees_issue411) {
      * excluded/skipped summary at all → this fails (reproduces the silent drop). */
     bool reports_excluded = strstr(resp, "excluded") != NULL || strstr(resp, "skipped") != NULL;
     free(resp);
+    char *name = cbm_project_name_from_path(tmp);
+    if (name) {
+        snprintf(args, sizeof(args), "{\"project\":\"%s\"}", name);
+        free(cbm_mcp_handle_tool(srv, "delete_project", args));
+        free(name);
+    }
     cbm_mcp_server_free(srv);
     th_rmtree(tmp);
     ASSERT_TRUE(reports_excluded);

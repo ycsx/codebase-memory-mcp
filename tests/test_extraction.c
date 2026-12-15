@@ -7,6 +7,7 @@
  */
 #include "test_framework.h"
 #include "cbm.h"
+#include "lang_specs.h"
 #include "../src/foundation/compat.h" /* cbm_clock_gettime (wide-flat scaling guard) */
 #include <time.h>
 #include "macro_table.h"
@@ -4558,7 +4559,480 @@ TEST(extract_cpp_inc_linkage_and_callback) {
     PASS();
 }
 
+TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
+    CBMFileResult *r = extract("import { useCallback, useState } from 'react';\n"
+                               "import { imported } from './lib';\n"
+                               "import { useStore } from './useStore';\n"
+                               "\n"
+                               "const moduleConst = wrap(() => 1);\n"
+                               "\n"
+                               "export function Panel(props: Props, onParam: () => void) {\n"
+                               "  const [open, setOpen] = useState(false);\n"
+                               "  const { removeItem } = useStore();\n"
+                               "  const submitForm = useCallback(async (v: string) => v, []);\n"
+                               "  const typedLocal = pick() as () => void;\n"
+                               "  const plainArrow = () => 1;\n"
+                               "  const castArrow = ((x: number) => x) as Fn;\n"
+                               "  function nestedDecl() { return 2; }\n"
+                               "  const go = () => {\n"
+                               "    submitForm('x');\n"
+                               "    lateBound();\n"
+                               "    setOpen(!open);\n"
+                               "    onParam();\n"
+                               "    typedLocal();\n"
+                               "    removeItem(1);\n"
+                               "    plainArrow();\n"
+                               "    castArrow(1);\n"
+                               "    nestedDecl();\n"
+                               "    moduleLevel();\n"
+                               "    moduleConst();\n"
+                               "    imported();\n"
+                               "  };\n"
+                               "  const lateBound = useCallback(() => 0, []);\n"
+                               "  return <button onClick={go} />;\n"
+                               "}\n"
+                               "\n"
+                               "export function sibling() {\n"
+                               "  return unboundHere();\n"
+                               "}\n",
+                               CBM_LANG_TSX, "t", "Panel.tsx");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    struct {
+        const char *callee;
+        bool expect_bound;
+        int seen;
+    } cases[] = {
+        {"submitForm", true, 0},   /* const x = useCallback(...): the reported shape    */
+        {"lateBound", true, 0},    /* same, declared after the caller (const TDZ scope) */
+        {"setOpen", true, 0},      /* array-pattern element                             */
+        {"onParam", true, 0},      /* parameter                                         */
+        {"typedLocal", true, 0},   /* call result behind a type assertion               */
+        {"removeItem", false, 0},  /* object-pattern key: names a member, keep guess    */
+        {"plainArrow", false, 0},  /* arrow-valued const: a real definition             */
+        {"castArrow", false, 0},   /* arrow behind parentheses and `as`                 */
+        {"nestedDecl", false, 0},  /* nested function declaration                       */
+        {"moduleLevel", false, 0}, /* unbound: the true cross-file edge                 */
+        {"moduleConst", false, 0}, /* module-scope binding, not a local                 */
+        {"imported", false, 0},    /* import binding                                    */
+        {"unboundHere", false, 0}, /* unbound in a sibling function                     */
+    };
+    const int case_count = (int)(sizeof(cases) / sizeof(cases[0]));
+
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *cn = r->calls.items[i].callee_name;
+        if (!cn) {
+            continue;
+        }
+        for (int c = 0; c < case_count; c++) {
+            if (strcmp(cn, cases[c].callee) != 0) {
+                continue;
+            }
+            cases[c].seen++;
+            if (r->calls.items[i].callee_is_locally_bound != cases[c].expect_bound) {
+                printf("  bare-call flag mismatch for %s(): got %d, expected %d\n", cases[c].callee,
+                       r->calls.items[i].callee_is_locally_bound ? 1 : 0,
+                       cases[c].expect_bound ? 1 : 0);
+            }
+            ASSERT_EQ(r->calls.items[i].callee_is_locally_bound, cases[c].expect_bound);
+        }
+    }
+    /* Each shape must appear exactly once, so a missed extraction cannot let the
+     * loop above pass vacuously. */
+    for (int c = 0; c < case_count; c++) {
+        if (cases[c].seen != 1) {
+            printf("  bare call %s() extracted %d times, expected 1\n", cases[c].callee,
+                   cases[c].seen);
+        }
+        ASSERT_EQ(cases[c].seen, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_js_bare_calls_follow_nearest_scope) {
+    CBMFileResult *r = extract(
+        "function run(cb) {\n"
+        "  cb();\n"
+        "  { const cb = () => 1; cb(); }\n"
+        "  const inner = () => { cb(); obj.cb(); };\n"
+        "  { let action = makeAction(); action(); }\n"
+        "  action();\n"
+        "  if (ok) { var late = factory(); }\n"
+        "  late();\n"
+        "  const f = handler => handler();\n"
+        "}\n"
+        "function other() { cb(); late(); }\n",
+        CBM_LANG_JAVASCRIPT, "t", "nested.js");
+    ASSERT_NOT_NULL(r);
+    int matched = 0;
+    const bool expected[] = {true, false, true, true, false, true, true, false, false};
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (strcmp(c->callee_name, "cb") == 0 || strcmp(c->callee_name, "action") == 0 ||
+            strcmp(c->callee_name, "late") == 0 || strcmp(c->callee_name, "handler") == 0) {
+            ASSERT_LT(matched, (int)(sizeof(expected) / sizeof(expected[0])));
+            ASSERT_EQ(c->callee_is_locally_bound, expected[matched]);
+            matched++;
+        } else {
+            ASSERT_FALSE(c->callee_is_locally_bound);
+        }
+    }
+    ASSERT_EQ(matched, (int)(sizeof(expected) / sizeof(expected[0])));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* True when a channel with this name/transport/direction was extracted. */
+static int has_channel(CBMFileResult *r, const char *name, const char *transport,
+                       CBMChannelDirection dir) {
+    for (int i = 0; i < r->channels.count; i++) {
+        const CBMChannel *c = &r->channels.items[i];
+        if (c->channel_name && strcmp(c->channel_name, name) == 0 && c->transport &&
+            strcmp(c->transport, transport) == 0 && c->direction == dir)
+            return 1;
+    }
+    return 0;
+}
+
+/* Phoenix pub/sub and channel listeners. Both branches were unreachable: the
+ * emit side looked up an "arguments" FIELD that tree-sitter-elixir does not
+ * define, and the listener side dispatched on a "def" NODE TYPE that does not
+ * exist (Elixir defs are `call` nodes), so a Phoenix app produced no channels
+ * at all. */
+TEST(elixir_channels_pubsub_and_handle_in) {
+    CBMFileResult *r =
+        extract("defmodule Acme.Notifier do\n"
+                "  def announce(p) do\n"
+                "    Phoenix.PubSub.broadcast(Acme.PubSub, \"user:created\", p)\n"
+                "  end\n"
+                "  def watch, do: Phoenix.PubSub.subscribe(Acme.PubSub, \"user:updated\")\n"
+                "end\n"
+                "defmodule AcmeWeb.RoomChannel do\n"
+                "  def handle_in(\"new_msg\", payload, socket) do\n"
+                "    push(socket, \"pong\", %{})\n"
+                "    {:noreply, socket}\n"
+                "  end\n"
+                "  def handle_in(\"ping\", _p, socket) when is_map(socket) do\n"
+                "    {:noreply, socket}\n"
+                "  end\n"
+                "end\n",
+                CBM_LANG_ELIXIR, "t", "chan.ex");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_channel(r, "user:created", "phoenix_pubsub", CBM_CHANNEL_EMIT));
+    ASSERT(has_channel(r, "user:updated", "phoenix_pubsub", CBM_CHANNEL_LISTEN));
+    /* handle_in clauses are listeners — including the guarded one. */
+    ASSERT(has_channel(r, "new_msg", "phoenix_channel", CBM_CHANNEL_LISTEN));
+    ASSERT(has_channel(r, "ping", "phoenix_channel", CBM_CHANNEL_LISTEN));
+    /* A bare push/broadcast inside the channel module is an emit. */
+    ASSERT(has_channel(r, "pong", "phoenix_channel", CBM_CHANNEL_EMIT));
+    cbm_free_result(r);
+    PASS();
+}
+
+typedef struct {
+    const char *name;
+    CBMLanguage lang;
+    int n_small;
+    int n_big;
+    const char *prefix;
+    const char *line;
+    const char *suffix;
+    const char *expected_channel;
+    const char *expected_transport;
+    CBMChannelDirection expected_dir;
+} wide_channel_case_t;
+
+/* Time cbm_extract_channels() alone on a pre-parsed wide-flat AST of n filler
+ * siblings followed by a channel site (best of reps runs). Isolates the channel
+ * walks from parsing and other passes so O(n^2) index-based child pushes fail
+ * decisively while linear cursor pushes stay well under the scaling bound. */
+static long extract_channels_wide_best_us(const wide_channel_case_t *tc, int n, int reps,
+                                          int *out_matched) {
+    const TSLanguage *ts_lang = cbm_ts_language(tc->lang);
+    if (!ts_lang) {
+        return -1;
+    }
+    const size_t pre_len = strlen(tc->prefix);
+    const size_t line_len = strlen(tc->line);
+    const size_t suf_len = strlen(tc->suffix);
+    const size_t total = pre_len + (size_t)n * line_len + suf_len;
+    char *src = malloc(total + 1);
+    if (!src) {
+        return -1;
+    }
+    size_t off = 0;
+    memcpy(src + off, tc->prefix, pre_len);
+    off += pre_len;
+    for (int i = 0; i < n; i++) {
+        memcpy(src + off, tc->line, line_len);
+        off += line_len;
+    }
+    memcpy(src + off, tc->suffix, suf_len);
+    off += suf_len;
+    src[off] = '\0';
+
+    TSParser *parser = ts_parser_new();
+    if (!parser) {
+        free(src);
+        return -1;
+    }
+    if (!ts_parser_set_language(parser, ts_lang)) {
+        ts_parser_delete(parser);
+        free(src);
+        return -1;
+    }
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)off);
+    if (!tree) {
+        ts_parser_delete(parser);
+        free(src);
+        return -1;
+    }
+
+    long best_us = -1;
+    int matched = 0;
+    TSNode root = ts_tree_root_node(tree);
+    for (int rep = 0; rep < reps; rep++) {
+        CBMFileResult result;
+        memset(&result, 0, sizeof(result));
+        cbm_arena_init(&result.arena);
+
+        CBMExtractCtx ctx = {
+            .arena = &result.arena,
+            .result = &result,
+            .source = src,
+            .source_len = (int)off,
+            .language = tc->lang,
+            .project = "proj",
+            .rel_path = "wide",
+            .root = root,
+        };
+
+        struct timespec a;
+        struct timespec b;
+        cbm_clock_gettime(CLOCK_MONOTONIC, &a);
+        cbm_extract_channels(&ctx);
+        cbm_clock_gettime(CLOCK_MONOTONIC, &b);
+
+        long us = (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000L;
+        int ok =
+            has_channel(&result, tc->expected_channel, tc->expected_transport, tc->expected_dir);
+        cbm_arena_destroy(&result.arena);
+
+        if (best_us < 0 || us < best_us) {
+            best_us = us;
+            matched = ok;
+        }
+    }
+
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    free(src);
+    *out_matched = matched;
+    return best_us;
+}
+
+TEST(extract_channels_wide_flat_is_linear) {
+    /* Every non-JS channel walker in extract_channels.c previously pushed
+     * children with reverse ts_node_child(node, i) loops — O(n^2) per wide
+     * node. At 20x growth of flat comment siblings, quadratic walks grow ~400x
+     * while ts_nstack_push_children grows ~20x; bound 50 splits them cleanly
+     * across optimized and sanitizer toolchains. Python uses 150 -> 3,000 so
+     * tree-sitter-python's own comment scanner stays fast in CI while still
+     * exercising both scan_string_consts_python and extract_channels_python. */
+    enum {
+        CH_PY_SMALL = 150,
+        CH_PY_BIG = 3000,
+        CH_SMALL = 500,
+        CH_BIG = 10000,
+        CH_RATIO_MAX = 50,
+        CH_FLOOR_US = 5000,
+        CH_REPS = 3,
+    };
+    static const wide_channel_case_t cases[] = {
+        {
+            "python",
+            CBM_LANG_PYTHON,
+            CH_PY_SMALL,
+            CH_PY_BIG,
+            "EVT = \"order.created\"\n",
+            "# filler\n",
+            "sio.emit(EVT, data)\n",
+            "order.created",
+            "socketio",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "go",
+            CBM_LANG_GO,
+            CH_SMALL,
+            CH_BIG,
+            "package p\n",
+            "// filler\n",
+            "func f() { conn.WriteMessage(1, b) }\n",
+            "f",
+            "websocket",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "java",
+            CBM_LANG_JAVA,
+            CH_SMALL,
+            CH_BIG,
+            "class C {\n",
+            "// filler\n",
+            "void f() { template.convertAndSend(\"/topic/x\", m); }\n}\n",
+            "/topic/x",
+            "spring_websocket",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "csharp",
+            CBM_LANG_CSHARP,
+            CH_SMALL,
+            CH_BIG,
+            "class C {\n",
+            "// filler\n",
+            "void f() { Clients.All.SendAsync(\"ping\", x); }\n}\n",
+            "ping",
+            "signalr",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "ruby",
+            CBM_LANG_RUBY,
+            CH_SMALL,
+            CH_BIG,
+            "",
+            "# filler\n",
+            "ActionCable.server.broadcast(\"chat\", x)\n",
+            "chat",
+            "actioncable",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "elixir",
+            CBM_LANG_ELIXIR,
+            CH_SMALL,
+            CH_BIG,
+            "defmodule M do\n",
+            "# filler\n",
+            "def f, do: Phoenix.PubSub.broadcast(P, \"ev\", x)\nend\n",
+            "ev",
+            "phoenix_pubsub",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "rust",
+            CBM_LANG_RUST,
+            CH_SMALL,
+            CH_BIG,
+            "",
+            "// filler\n",
+            "fn f() { sink.send(msg); }\n",
+            "f",
+            "websocket",
+            CBM_CHANNEL_EMIT,
+        },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int matched_small = 0;
+        int matched_big = 0;
+        long t_small =
+            extract_channels_wide_best_us(&cases[i], cases[i].n_small, CH_REPS, &matched_small);
+        long t_big =
+            extract_channels_wide_best_us(&cases[i], cases[i].n_big, CH_REPS, &matched_big);
+        ASSERT_GTE(t_small, 0);
+        ASSERT_GTE(t_big, 0);
+        ASSERT_TRUE(matched_small);
+        ASSERT_TRUE(matched_big);
+        long base = t_small > CH_FLOOR_US ? t_small : CH_FLOOR_US;
+        if (t_big > CH_RATIO_MAX * base) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "extract_channels(%s) 20x wide-flat scaling: %ldus -> %ldus "
+                     "(> %dx base %ldus) — quadratic child access",
+                     cases[i].name, t_small, t_big, CH_RATIO_MAX, base);
+            FAIL(msg);
+        }
+    }
+    PASS();
+}
+
+TEST(extract_java_jaxrs_path_composition_issue1005) {
+    CBMFileResult *r = extract("import jakarta.ws.rs.GET;\n"
+                               "import jakarta.ws.rs.Path;\n"
+                               "@Path(\"/api/v1/widgets\")\n"
+                               "public class WidgetResource {\n"
+                               "  @GET\n"
+                               "  public String list() { return \"\"; }\n"
+                               "  @GET\n"
+                               "  @Path(\"/count\")\n"
+                               "  public String count() { return \"\"; }\n"
+                               "}\n",
+                               CBM_LANG_JAVA, "t", "WidgetResource.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *list = find_def_by_name(r, "list");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(list->route_path);
+    ASSERT_STR_EQ(list->route_path, "/api/v1/widgets");
+    ASSERT_STR_EQ(list->route_method, "GET");
+    const CBMDefinition *count = find_def_by_name(r, "count");
+    ASSERT_NOT_NULL(count);
+    ASSERT_NOT_NULL(count->route_path);
+    ASSERT_STR_EQ(count->route_path, "/api/v1/widgets/count");
+    ASSERT_STR_EQ(count->route_method, "GET");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_java_jaxrs_relative_path_templates) {
+    CBMFileResult *r = extract("import jakarta.ws.rs.GET;\n"
+                               "import jakarta.ws.rs.Path;\n"
+                               "@Path(\"api/v1/widgets\")\n"
+                               "public class WidgetResource {\n"
+                               "  @GET\n"
+                               "  public String list() { return \"\"; }\n"
+                               "  @GET\n"
+                               "  @Path(\"count\")\n"
+                               "  public String count() { return \"\"; }\n"
+                               "  @GET\n"
+                               "  @Path(\"{id}/tags\")\n"
+                               "  public String tags() { return \"\"; }\n"
+                               "}\n",
+                               CBM_LANG_JAVA, "t", "WidgetResource.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *list = find_def_by_name(r, "list");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(list->route_path);
+    ASSERT_STR_EQ(list->route_path, "/api/v1/widgets");
+    ASSERT_STR_EQ(list->route_method, "GET");
+    const CBMDefinition *count = find_def_by_name(r, "count");
+    ASSERT_NOT_NULL(count);
+    ASSERT_NOT_NULL(count->route_path);
+    ASSERT_STR_EQ(count->route_path, "/api/v1/widgets/count");
+    ASSERT_STR_EQ(count->route_method, "GET");
+    const CBMDefinition *tags = find_def_by_name(r, "tags");
+    ASSERT_NOT_NULL(tags);
+    ASSERT_NOT_NULL(tags->route_path);
+    ASSERT_STR_EQ(tags->route_path, "/api/v1/widgets/{id}/tags");
+    ASSERT_STR_EQ(tags->route_method, "GET");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
+    RUN_TEST(extract_java_jaxrs_path_composition_issue1005);
+    RUN_TEST(extract_java_jaxrs_relative_path_templates);
+    RUN_TEST(elixir_channels_pubsub_and_handle_in);
+    RUN_TEST(extract_channels_wide_flat_is_linear);
+    RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
+    RUN_TEST(extract_js_bare_calls_follow_nearest_scope);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
     /* Initialize extraction library */
     cbm_init();

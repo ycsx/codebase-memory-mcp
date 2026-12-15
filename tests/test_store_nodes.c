@@ -276,8 +276,7 @@ TEST(store_document_review_survives_graph_reset_and_reopen) {
     ASSERT_STR_EQ(token, "remember");
     free(token);
     free(reviewed_at);
-    ASSERT_EQ(cbm_store_document_review_set(s, "p", "doc", "code", "query-handle"),
-              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_document_review_set(s, "p", "doc", "code", "query-handle"), CBM_STORE_OK);
     ASSERT_EQ(cbm_store_document_review_get(s, "p", "doc", "code", &token, &reviewed_at),
               CBM_STORE_OK);
     ASSERT_STR_EQ(token, "query-handle");
@@ -322,8 +321,7 @@ TEST(store_document_review_legacy_and_invalid_arguments) {
     ASSERT_EQ(cbm_store_document_review_set(s, "p", "doc", "code", ""), CBM_STORE_ERR);
     ASSERT_EQ(cbm_store_document_review_get(s, "p", "doc", "code", NULL, &reviewed_at),
               CBM_STORE_ERR);
-    ASSERT_EQ(cbm_store_document_review_get(s, "p", "doc", "code", &token, &token),
-              CBM_STORE_ERR);
+    ASSERT_EQ(cbm_store_document_review_get(s, "p", "doc", "code", &token, &token), CBM_STORE_ERR);
     ASSERT_EQ(cbm_store_exec(s, "DROP TABLE document_reviews;"), CBM_STORE_OK);
     ASSERT_EQ(cbm_store_document_review_get(s, "p", "doc", "code", &token, &reviewed_at),
               CBM_STORE_NOT_FOUND);
@@ -2176,7 +2174,136 @@ TEST(store_coverage_replace_rolls_back_when_shadow_rebuild_fails) {
     PASS();
 }
 
+static void qn_lookup_node(cbm_store_t *s, const char *name, const char *qn) {
+    cbm_node_t n = {.project = "test",
+                    .label = "Method",
+                    .name = name,
+                    .qualified_name = qn,
+                    .file_path = "a.java",
+                    .start_line = 1,
+                    .end_line = 2};
+    cbm_store_upsert_node(s, &n);
+}
+
+/* The suffix tier matches its text literally: '_' is not a LIKE wildcard,
+ * so `my_func` must not also find `myXfunc`. */
+TEST(store_qn_suffix_is_literal) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    qn_lookup_node(s, "my_func", "test.a.my_func");
+    qn_lookup_node(s, "myXfunc", "test.a.myXfunc");
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, "test", "my_func", &nodes, &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(nodes[0].qualified_name, "test.a.my_func");
+    cbm_store_free_nodes(nodes, count);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_qn_suffix_treats_scope_operator_as_dot) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    qn_lookup_node(s, "run", "test.src.JobRunner.run");
+    qn_lookup_node(s, "step", "test.src.Outer::Inner.step");
+    static const struct {
+        const char *suffix;
+        const char *expect_qn;
+    } cases[] = {
+        {"JobRunner::run", "test.src.JobRunner.run"},
+        {"JobRunner.run", "test.src.JobRunner.run"},
+        {"Outer::Inner.step", "test.src.Outer::Inner.step"},
+        {"Outer.Inner.step", "test.src.Outer::Inner.step"},
+        {"Outer::Inner::step", "test.src.Outer::Inner.step"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, "test", cases[i].suffix, &nodes, &count),
+                  CBM_STORE_OK);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(nodes[0].qualified_name, cases[i].expect_qn);
+        cbm_store_free_nodes(nodes, count);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+/* A suffix longer than the old 512-byte pattern buffer is not truncated into
+ * a pattern that matches nothing. */
+TEST(store_qn_suffix_is_unbounded) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    char leaf[601];
+    memset(leaf, 'a', sizeof(leaf) - 1);
+    leaf[sizeof(leaf) - 1] = '\0';
+    char long_qn[640];
+    char long_suffix[640];
+    snprintf(long_qn, sizeof(long_qn), "test.m.%s", leaf);
+    snprintf(long_suffix, sizeof(long_suffix), "m.%s", leaf);
+    qn_lookup_node(s, leaf, long_qn);
+
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, "test", long_suffix, &nodes, &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(nodes[0].qualified_name, long_qn);
+    cbm_store_free_nodes(nodes, count);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_publish_index_retains_decisions_and_rolls_back) {
+    cbm_store_t *live = cbm_store_open_memory();
+    cbm_store_t *stage = cbm_store_open_memory();
+    ASSERT_NOT_NULL(live);
+    ASSERT_NOT_NULL(stage);
+    ASSERT_EQ(cbm_store_upsert_project(live, "p", "old"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_project(stage, "p", "new"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(live, "INSERT INTO project_summaries VALUES "
+                                   "('p','Keep this decision','hash-1','created','updated')"),
+              CBM_STORE_OK);
+
+    /* A write transaction on the destination makes SQLite refuse the
+     * backup. No rows from the staged index should be visible. */
+    ASSERT_EQ(cbm_store_exec(live, "BEGIN IMMEDIATE"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_publish_index(live, stage, "p"), CBM_STORE_ERR);
+    ASSERT_EQ(cbm_store_exec(live, "ROLLBACK"), CBM_STORE_OK);
+    cbm_project_t info = {0};
+    ASSERT_EQ(cbm_store_get_project(live, "p", &info), CBM_STORE_OK);
+    ASSERT_STR_EQ(info.root_path, "old");
+    cbm_project_free_fields(&info);
+    ASSERT_EQ(cbm_store_publish_index(live, stage, "p"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_get_project(live, "p", &info), CBM_STORE_OK);
+    ASSERT_STR_EQ(info.root_path, "new");
+    cbm_project_free_fields(&info);
+
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(live),
+                                 "SELECT summary, source_hash, created_at, updated_at FROM "
+                                 "project_summaries WHERE project='p'",
+                                 -1, &stmt, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 0), "Keep this decision");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 1), "hash-1");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 2), "created");
+    ASSERT_STR_EQ((const char *)sqlite3_column_text(stmt, 3), "updated");
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    cbm_store_close(stage);
+    cbm_store_close(live);
+    PASS();
+}
+
 SUITE(store_nodes) {
+    RUN_TEST(store_publish_index_retains_decisions_and_rolls_back);
+    RUN_TEST(store_qn_suffix_is_literal);
+    RUN_TEST(store_qn_suffix_treats_scope_operator_as_dot);
+    RUN_TEST(store_qn_suffix_is_unbounded);
     RUN_TEST(store_document_review_roundtrip_and_isolation);
     RUN_TEST(store_document_review_survives_graph_reset_and_reopen);
     RUN_TEST(store_document_review_legacy_and_invalid_arguments);

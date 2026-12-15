@@ -127,6 +127,8 @@ void cbm_ts_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);
 // shared-registry dispatch eliminates; must stay 0 on the shared path).
 long cbm_ts_full_registry_builds(void);
 void cbm_ts_full_registry_builds_reset(void);
+// Remaining type-text work on this thread. -1 means unlimited.
+int64_t cbm_ts_lsp_test_budget_remaining(void);
 
 // --- Batch cross-file LSP ---
 

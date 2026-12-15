@@ -461,10 +461,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
         edge_count++;
     }
 
-    /* Apply per-file temporal metadata to existing File nodes so callers
-     * can query change_count / last_modified for hotspot analysis. The
-     * extension is re-derived and JSON-escaped to keep the props blob
-     * well-formed even for paths with quotes or backslashes. */
+    /* Merge temporal values without dropping package or other File metadata. */
     for (int i = 0; i < result->file_temporal_count; i++) {
         const cbm_file_temporal_t *ft = &result->file_temporal[i];
         char *qn = cbm_pipeline_fqn_compute(ctx->project_name, ft->file_path, "__file__");
@@ -474,19 +471,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
             continue;
         }
 
-        const char *base = strrchr(ft->file_path, '/');
-        base = base ? base + SKIP_ONE : ft->file_path;
-        const char *ext = strrchr(base, '.');
-        char ext_escaped[CBM_SZ_64];
-        cbm_json_escape(ext_escaped, (int)sizeof(ext_escaped), ext ? ext : "");
-
-        char props[CBM_SZ_256];
-        snprintf(props, sizeof(props),
-                 "{\"extension\":\"%s\",\"last_modified\":%lld,\"change_count\":%d}", ext_escaped,
-                 ft->last_modified, ft->change_count);
-
-        cbm_gbuf_upsert_node(ctx->gbuf, node->label, node->name, node->qualified_name,
-                             node->file_path, node->start_line, node->end_line, props);
+        cbm_pipeline_update_file_metadata(ctx->gbuf, node, NULL, ft);
     }
 
     return edge_count;

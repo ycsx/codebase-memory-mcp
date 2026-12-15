@@ -22,6 +22,8 @@
 #include "foundation/compat_fs.h"
 #include "foundation/limits.h"
 #include "cbm.h"
+#include "helpers.h"
+#include <yyjson/yyjson.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -432,9 +434,102 @@ static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *no
     }
 }
 
+/* Java graph QNs start with the source directory. A single-type import
+ * starts with the declared package and keeps every enclosing type (#1233). */
+static bool java_import_matches(const cbm_gbuf_t *gbuf, const char *project,
+                                const cbm_gbuf_node_t *type, CBMLanguage lang, const char *path) {
+    char *file_qn = cbm_pipeline_fqn_compute(project, type->file_path, "__file__");
+    const cbm_gbuf_node_t *file = file_qn ? cbm_gbuf_find_by_qn(gbuf, file_qn) : NULL;
+    free(file_qn);
+    if (!file || !file->properties_json) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(file->properties_json, strlen(file->properties_json), 0);
+    const char *pkg = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "package"));
+    size_t len = pkg ? strlen(pkg) : 0;
+    bool matches = false;
+    if (len && strncmp(path, pkg, len) == 0 && path[len] == '.') {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        const char *module = cbm_fqn_module_source_lang(&arena, project, type->file_path, lang);
+        const char *qn = module ? cbm_arena_sprintf(&arena, "%s%s", module, path + len) : NULL;
+        matches = qn && strcmp(qn, type->qualified_name) == 0;
+        cbm_arena_destroy(&arena);
+    }
+    yyjson_doc_free(doc);
+    return matches;
+}
+
+static bool java_imported_base(const cbm_gbuf_t *gbuf, const char *project,
+                               const CBMImportArray *imports, const char *name,
+                               const cbm_gbuf_node_t **out) {
+    *out = NULL;
+    const char *path = NULL;
+    for (int i = 0; imports && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, name) == 0) {
+            if (path && strcmp(path, imp->module_path) != 0) {
+                return true;
+            }
+            path = imp->module_path;
+        }
+    }
+    if (!path) {
+        return false;
+    }
+    const cbm_gbuf_node_t **hits = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, name, &hits, &count) != 0) {
+        return true;
+    }
+    bool jvm_candidate = false;
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *type = hits[i];
+        if (!type || !type->file_path || !type->qualified_name ||
+            !cbm_label_is_type_like(type->label)) {
+            continue;
+        }
+        CBMLanguage lang = cbm_language_for_filename(type->file_path);
+        if (lang != CBM_LANG_JAVA && lang != CBM_LANG_KOTLIN) {
+            continue;
+        }
+        jvm_candidate = true;
+        if (java_import_matches(gbuf, project, type, lang, path)) {
+            if (*out) {
+                *out = NULL;
+                return true;
+            }
+            *out = type;
+        }
+    }
+    return jvm_candidate;
+}
+
+/* The sequential and worker passes must resolve the same base and edge kind.
+ * A single-type Java import with no matching project declaration is external. */
+int cbm_semantic_base_edges(const cbm_base_scope_t *scope, cbm_gbuf_t *edges,
+                            const CBMDefinition *def, const cbm_gbuf_node_t *node) {
+    int count = 0;
+    for (int b = 0; def->base_classes && def->base_classes[b]; b++) {
+        const char *name = def->base_classes[b];
+        const cbm_gbuf_node_t *base = NULL;
+        if (!scope->java_imports ||
+            !java_imported_base(scope->gbuf, scope->project, scope->java_imports, name, &base)) {
+            const char *qn = resolve_as_class(scope->registry, name, scope->module_qn,
+                                              scope->imp_keys, scope->imp_vals, scope->imp_count);
+            base = qn ? cbm_gbuf_find_by_qn(scope->gbuf, qn) : NULL;
+        }
+        if (base && node->id != base->id) {
+            cbm_gbuf_insert_edge(edges, node->id, base->id, cbm_semantic_base_edge_type(base),
+                                 "{}");
+            count++;
+        }
+    }
+    return count;
+}
+
 static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
-                                  const char *module_qn, const char **imp_keys,
-                                  const char **imp_vals, int imp_count, int *inherits_count,
+                                  const cbm_base_scope_t *scope, int *inherits_count,
                                   int *decorates_count) {
     if (!def->qualified_name) {
         return;
@@ -443,25 +538,11 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
     if (!node) {
         return;
     }
-    if (def->base_classes) {
-        for (int b = 0; def->base_classes[b]; b++) {
-            const char *base_qn = resolve_as_class(ctx->registry, def->base_classes[b], module_qn,
-                                                   imp_keys, imp_vals, imp_count);
-            if (!base_qn) {
-                continue;
-            }
-            const cbm_gbuf_node_t *base_node = cbm_gbuf_find_by_qn(ctx->gbuf, base_qn);
-            if (base_node && node->id != base_node->id) {
-                cbm_gbuf_insert_edge(ctx->gbuf, node->id, base_node->id,
-                                     cbm_semantic_base_edge_type(base_node), "{}");
-                (*inherits_count)++;
-            }
-        }
-    }
+    *inherits_count += cbm_semantic_base_edges(scope, ctx->gbuf, def, node);
     if (def->decorators) {
         for (int dc = 0; def->decorators[dc]; dc++) {
-            resolve_decorator(ctx, node, def->decorators[dc], module_qn, imp_keys, imp_vals,
-                              imp_count, decorates_count);
+            resolve_decorator(ctx, node, def->decorators[dc], scope->module_qn, scope->imp_keys,
+                              scope->imp_vals, scope->imp_count, decorates_count);
         }
     }
 }
@@ -550,9 +631,18 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
                                                       ps_module_is_dir(files[i].language));
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
+        const cbm_base_scope_t scope = {
+            .registry = ctx->registry,
+            .gbuf = ctx->gbuf,
+            .project = ctx->project_name,
+            .java_imports = files[i].language == CBM_LANG_JAVA ? &result->imports : NULL,
+            .module_qn = module_qn,
+            .imp_keys = imp_keys,
+            .imp_vals = imp_vals,
+            .imp_count = imp_count};
         for (int d = 0; d < result->defs.count; d++) {
-            sem_process_def_edges(ctx, &result->defs.items[d], module_qn, imp_keys, imp_vals,
-                                  imp_count, &inherits_count, &decorates_count);
+            sem_process_def_edges(ctx, &result->defs.items[d], &scope, &inherits_count,
+                                  &decorates_count);
         }
 
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */

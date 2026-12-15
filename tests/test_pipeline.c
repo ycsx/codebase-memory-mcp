@@ -314,13 +314,32 @@ TEST(pipeline_adr_survives_full_reindex) {
     cbm_store_t *s1 = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s1);
     ASSERT_EQ(cbm_store_adr_store(s1, project_copy, adr_text), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_document_review_set(s1, project_copy, "doc:guide", "file:main.py",
-                                           "review-v1"), CBM_STORE_OK);
+    ASSERT_EQ(
+        cbm_store_document_review_set(s1, project_copy, "doc:guide", "file:main.py", "review-v1"),
+        CBM_STORE_OK);
     char *review_token = NULL;
     char *reviewed_at = NULL;
     ASSERT_EQ(cbm_store_document_review_get(s1, project_copy, "doc:guide", "file:main.py",
-                                           &review_token, &reviewed_at), CBM_STORE_OK);
+                                            &review_token, &reviewed_at),
+              CBM_STORE_OK);
     free(review_token);
+    cbm_store_close(s1);
+
+    /* A one-file edit must take the incremental route and retain the ADR. */
+    f = fopen(path, "w");
+    ASSERT_NOT_NULL(f);
+    fprintf(f, "def foo():\n    return 42\n");
+    fclose(f);
+    cbm_pipeline_t *delta = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(delta);
+    ASSERT_EQ(cbm_pipeline_run(delta), 0);
+    cbm_pipeline_free(delta);
+    s1 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s1);
+    cbm_adr_t retained = {0};
+    ASSERT_EQ(cbm_store_adr_get(s1, project_copy, &retained), CBM_STORE_OK);
+    ASSERT_STR_EQ(retained.content, adr_text);
+    cbm_store_adr_free(&retained);
     /* No hashes guarantees the full-reindex path, independent of thresholds. */
     ASSERT_EQ(cbm_store_delete_file_hashes(s1, project_copy), CBM_STORE_OK);
     cbm_store_close(s1);
@@ -352,7 +371,8 @@ TEST(pipeline_adr_survives_full_reindex) {
     char *restored_token = NULL;
     char *restored_at = NULL;
     ASSERT_EQ(cbm_store_document_review_get(s2, project_copy, "doc:guide", "file:main.py",
-                                           &restored_token, &restored_at), CBM_STORE_OK);
+                                            &restored_token, &restored_at),
+              CBM_STORE_OK);
     ASSERT_STR_EQ(restored_token, "review-v1");
     ASSERT_STR_EQ(restored_at, reviewed_at);
     free(restored_token);
@@ -6249,12 +6269,14 @@ TEST(incremental_detects_changed_file) {
 
     cbm_store_t *before = cbm_store_open_path(g_incr_dbpath);
     ASSERT_NOT_NULL(before);
-    ASSERT_EQ(cbm_store_document_review_set(before, project, "doc:guide", "file:helper.go",
-                                           "review-v1"), CBM_STORE_OK);
+    ASSERT_EQ(
+        cbm_store_document_review_set(before, project, "doc:guide", "file:helper.go", "review-v1"),
+        CBM_STORE_OK);
     char *review_token = NULL;
     char *reviewed_at = NULL;
     ASSERT_EQ(cbm_store_document_review_get(before, project, "doc:guide", "file:helper.go",
-                                           &review_token, &reviewed_at), CBM_STORE_OK);
+                                            &review_token, &reviewed_at),
+              CBM_STORE_OK);
     free(review_token);
     cbm_store_close(before);
 
@@ -6281,7 +6303,8 @@ TEST(incremental_detects_changed_file) {
     char *restored_token = NULL;
     char *restored_at = NULL;
     ASSERT_EQ(cbm_store_document_review_get(s, project, "doc:guide", "file:helper.go",
-                                           &restored_token, &restored_at), CBM_STORE_OK);
+                                            &restored_token, &restored_at),
+              CBM_STORE_OK);
     ASSERT_STR_EQ(restored_token, "review-v1");
     ASSERT_STR_EQ(restored_at, reviewed_at);
     free(restored_token);
@@ -6394,8 +6417,9 @@ TEST(pipeline_document_reviews_survive_interleaved_update_and_cancel) {
 
         cbm_store_t *s = cbm_store_open_path(g_incr_dbpath);
         ASSERT_NOT_NULL(s);
-        ASSERT_EQ(cbm_store_document_review_set(s, project, "doc:guide", "file:helper.go",
-                                               "review-v1"), CBM_STORE_OK);
+        ASSERT_EQ(
+            cbm_store_document_review_set(s, project, "doc:guide", "file:helper.go", "review-v1"),
+            CBM_STORE_OK);
         if (scenario != 2) {
             ASSERT_EQ(cbm_store_delete_file_hashes(s, project), CBM_STORE_OK);
         }
@@ -6432,8 +6456,9 @@ TEST(pipeline_document_reviews_survive_interleaved_update_and_cancel) {
         ASSERT_NOT_NULL(s);
         char *token = NULL;
         char *reviewed_at = NULL;
-        ASSERT_EQ(cbm_store_document_review_get(s, project, "doc:guide", "file:helper.go",
-                                               &token, &reviewed_at), CBM_STORE_OK);
+        ASSERT_EQ(cbm_store_document_review_get(s, project, "doc:guide", "file:helper.go", &token,
+                                                &reviewed_at),
+                  CBM_STORE_OK);
         ASSERT_STR_EQ(token, "late-review");
         ASSERT_STR_EQ(reviewed_at, g_review_during_reindex.reviewed_at);
         free(token);
@@ -6446,8 +6471,9 @@ TEST(pipeline_document_reviews_survive_interleaved_update_and_cancel) {
         cbm_pipeline_free(p);
         s = cbm_store_open_path(g_incr_dbpath);
         ASSERT_NOT_NULL(s);
-        ASSERT_EQ(cbm_store_document_review_get(s, project, "doc:guide", "file:helper.go",
-                                               &token, &reviewed_at), CBM_STORE_OK);
+        ASSERT_EQ(cbm_store_document_review_get(s, project, "doc:guide", "file:helper.go", &token,
+                                                &reviewed_at),
+                  CBM_STORE_OK);
         ASSERT_STR_EQ(token, "late-review");
         ASSERT_STR_EQ(reviewed_at, g_review_during_reindex.reviewed_at);
         free(token);
@@ -7651,7 +7677,170 @@ TEST(pipeline_inc_c_family_fragments) {
     PASS();
 }
 
+TEST(githistory_preserves_package_and_file_properties) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("pkg", "/tmp/pkg");
+    ASSERT_NOT_NULL(gb);
+    cbm_pipeline_ctx_t ctx = {.project_name = "pkg", .gbuf = gb};
+    cbm_file_temporal_t ft = {
+        .file_path = "alt/Beta.java", .last_modified = 3000000000LL, .change_count = 12};
+    char *qn = cbm_pipeline_fqn_compute("pkg", ft.file_path, "__file__");
+    ASSERT_NOT_NULL(qn);
+    const char *props = "{\"extension\":\".java\",\"package\":\"other\","
+                        "\"extra\":{\"owner\":\"team\\\"one\"},\"change_count\":1}";
+    int64_t id = cbm_gbuf_upsert_node(gb, "File", "Beta.java", qn, ft.file_path, 0, 0, props);
+    ASSERT(id > 0);
+    cbm_githistory_result_t result = {.file_temporal = &ft, .file_temporal_count = 1};
+    ASSERT_EQ(cbm_pipeline_githistory_apply(&ctx, &result), 0);
+    ft.change_count++;
+    ASSERT_EQ(cbm_pipeline_githistory_apply(&ctx, &result), 0);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    free(qn);
+    ASSERT_NOT_NULL(node);
+    ASSERT_EQ(node->id, id);
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_obj_size(root), 5);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "extension")), ".java");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "package")), "other");
+    yyjson_val *extra = yyjson_obj_get(root, "extra");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(extra, "owner")), "team\"one");
+    ASSERT_EQ(yyjson_get_sint(yyjson_obj_get(root, "change_count")), 13);
+    ASSERT_EQ(yyjson_get_sint(yyjson_obj_get(root, "last_modified")), ft.last_modified);
+    yyjson_doc_free(doc);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(namespace_map_preserves_siblings_and_long_names) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("pkg", "/tmp/pkg");
+    ASSERT_NOT_NULL(gb);
+    cbm_pipeline_ctx_t ctx = {.project_name = "pkg", .repo_path = "/tmp/pkg", .gbuf = gb};
+    char long_path[1500];
+    memset(long_path, 'x', sizeof(long_path));
+    memcpy(long_path + sizeof(long_path) - 6, ".java", 6);
+    CBMFileResult r = {.namespace_name = "demo::api"};
+    CBMFileResult *results[] = {&r, &r, &r, &r};
+    const char *paths[] = {"self.java", "missing.java", long_path, "last.java"};
+    CBMHashTable *map = cbm_pipeline_namespace_map_build("pkg", results, paths, 4);
+    ASSERT_NOT_NULL(map);
+    ASSERT_EQ(cbm_ht_count(map), 1);
+    char *source = cbm_pipeline_fqn_compute("pkg", paths[0], "__file__");
+    ASSERT_NOT_NULL(source);
+    for (int i = 0; i < 4; i++) {
+        if (i != 1) {
+            char *qn = cbm_pipeline_fqn_compute("pkg", paths[i], "__file__");
+            ASSERT_NOT_NULL(qn);
+            ASSERT(cbm_gbuf_upsert_node(gb, "File", paths[i], qn, paths[i], 0, 0, "{}") > 0);
+            free(qn);
+        }
+    }
+    CBMImport imp = {.module_path = "demo.api.*"};
+    const cbm_gbuf_node_t *target =
+        cbm_pipeline_resolve_import_node(&ctx, paths[0], source, &imp, map);
+    ASSERT_NOT_NULL(target);
+    ASSERT_STR_EQ(target->file_path, long_path);
+    imp.module_path = "demo\\api\\Member as Alias";
+    target = cbm_pipeline_resolve_import_node(&ctx, paths[3], NULL, &imp, map);
+    ASSERT_NOT_NULL(target);
+    ASSERT_STR_EQ(target->file_path, "self.java");
+    free(source);
+    cbm_pipeline_namespace_map_free(map);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* Graph ids and CALLS insertion order must not select a single "recursive"
+ * entry point. The component has two exits, only the deepest contributes. */
+TEST(pipeline_complexity_mutual_cycles_and_recompute) {
+    const char *const names[] = {"entry", "a", "b", "c", "deep", "shallow"};
+    const int loop[] = {1, 1, 2, 0, 4, 2};
+    const int edges[][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 1}, {1, 5}, {2, 4}, {2, 1}};
+    for (int reverse = 0; reverse < 2; reverse++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("cx", "/tmp/cx");
+        ASSERT_NOT_NULL(gb);
+        int64_t ids[6];
+        for (int j = 0; j < 6; j++) {
+            int i = reverse ? 5 - j : j;
+            char props[256];
+            snprintf(props, sizeof(props),
+                     "{\"nested\":{\"loop_depth\":99},\"loop_depth\":%d,"
+                     "\"transitive_loop_depth\":100,\"recursive\":true}",
+                     loop[i]);
+            ids[i] = cbm_gbuf_upsert_node(gb, i == 2 ? "Method" : "Function", names[i], names[i],
+                                          names[i], 1, 2, props);
+            ASSERT_GT(ids[i], 0);
+        }
+        for (int j = 0; j < 7; j++) {
+            int i = reverse ? 6 - j : j;
+            ASSERT_GT(cbm_gbuf_insert_edge(gb, ids[edges[i][0]], ids[edges[i][1]], "CALLS", "{}"),
+                      0);
+        }
+        cbm_pipeline_ctx_t ctx = {.project_name = "cx", .gbuf = gb};
+        cbm_pipeline_pass_complexity(&ctx);
+        cbm_pipeline_pass_complexity(&ctx);
+        const int expected[] = {8, 7, 7, 7, 4, 2};
+        for (int i = 0; i < 6; i++) {
+            const char *props = cbm_gbuf_find_by_id(gb, ids[i])->properties_json;
+            yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+            ASSERT_NOT_NULL(doc);
+            yyjson_val *obj = yyjson_doc_get_root(doc);
+            ASSERT_EQ(yyjson_obj_size(obj), 4);
+            ASSERT_EQ(yyjson_get_int(yyjson_obj_get(obj, "transitive_loop_depth")), expected[i]);
+            ASSERT_EQ(yyjson_get_bool(yyjson_obj_get(obj, "recursive")), i >= 1 && i <= 3);
+            ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_obj_get(obj, "nested"), "loop_depth")),
+                      99);
+            yyjson_doc_free(doc);
+        }
+        /* Break the cycle. Both retained members and their callers must be updated. */
+        ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "b"), 1);
+        cbm_pipeline_pass_complexity(&ctx);
+        const char *entry = cbm_gbuf_find_by_id(gb, ids[0])->properties_json;
+        ASSERT_NOT_NULL(strstr(entry, "\"transitive_loop_depth\":4"));
+        ASSERT_NOT_NULL(
+            strstr(cbm_gbuf_find_by_id(gb, ids[1])->properties_json, "\"recursive\":false"));
+        ASSERT_NOT_NULL(
+            strstr(cbm_gbuf_find_by_id(gb, ids[3])->properties_json, "\"recursive\":false"));
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
+TEST(pipeline_complexity_deep_calls_and_saturation) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("cx", "/tmp/cx");
+    ASSERT_NOT_NULL(gb);
+    int64_t prev = 0;
+    for (int i = 0; i < 1024; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "f%d", i);
+        int64_t id =
+            cbm_gbuf_upsert_node(gb, "Function", name, name, "chain.c", 1, 2, "{\"loop_depth\":1}");
+        ASSERT_GT(id, 0);
+        if (prev) {
+            ASSERT_GT(cbm_gbuf_insert_edge(gb, prev, id, "CALLS", "{}"), 0);
+        }
+        prev = id;
+    }
+    int64_t high = cbm_gbuf_upsert_node(gb, "Function", "huge", "huge", "high.c", 1, 2,
+                                        "{\"loop_depth\":2147483647,\"self_recursive\":true}");
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, high, prev, "CALLS", "{}"), 0);
+    cbm_pipeline_ctx_t ctx = {.project_name = "cx", .gbuf = gb};
+    cbm_pipeline_pass_complexity(&ctx);
+    const char *head = cbm_gbuf_find_by_qn(gb, "f0")->properties_json;
+    ASSERT_NOT_NULL(strstr(head, "\"transitive_loop_depth\":1024"));
+    ASSERT_NOT_NULL(strstr(head, "\"recursive\":false"));
+    const char *props = cbm_gbuf_find_by_id(gb, high)->properties_json;
+    ASSERT_NOT_NULL(strstr(props, "\"transitive_loop_depth\":2147483647"));
+    ASSERT_NOT_NULL(strstr(props, "\"recursive\":true"));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(pipeline) {
+    RUN_TEST(pipeline_complexity_mutual_cycles_and_recompute);
+    RUN_TEST(pipeline_complexity_deep_calls_and_saturation);
+    RUN_TEST(namespace_map_preserves_siblings_and_long_names);
+    RUN_TEST(githistory_preserves_package_and_file_properties);
     RUN_TEST(pipeline_inc_c_family_fragments);
     /* Index lock */
     RUN_TEST(pipeline_lock_try_acquire);

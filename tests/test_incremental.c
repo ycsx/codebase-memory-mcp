@@ -8,7 +8,7 @@
  * Includes performance metrics: wall-clock time and peak RSS on every index,
  * edge-type-specific assertions, and regression guards.
  *
- * Requires network access for initial clone. Skips gracefully if offline.
+ * The initial clone needs network access or a Git insteadOf mirror of the tag.
  */
 #include "../src/foundation/compat.h"
 #include "test_framework.h"
@@ -18,6 +18,8 @@
 #include <pipeline/pipeline.h>
 #include <foundation/log.h>
 #include <foundation/mem.h>
+#include <foundation/platform.h>
+#include <foundation/str_util.h>
 
 #include <stdarg.h>
 #include <string.h>
@@ -202,30 +204,38 @@ static int count_by_label(const char *label) {
 /* ── Setup / Teardown ─────────────────────────────────────────────── */
 
 static int incremental_setup(void) {
-    snprintf(g_tmpdir, sizeof(g_tmpdir), "/tmp/cbm_incr_XXXXXX");
-    if (!cbm_mkdtemp(g_tmpdir))
+    int len = snprintf(g_tmpdir, sizeof(g_tmpdir), "%s/cbm_incr_XXXXXX", cbm_tmpdir());
+    if (len < 0 || len >= (int)sizeof(g_tmpdir) || !cbm_mkdtemp(g_tmpdir)) {
+        g_tmpdir[0] = '\0';
         return -1;
+    }
 
+    cbm_normalize_path_sep(g_tmpdir);
     snprintf(g_repodir, sizeof(g_repodir), "%s/fastapi", g_tmpdir);
+    if (!cbm_validate_shell_path_arg(g_repodir))
+        return -1;
 
     /* On CI, use sparse checkout to skip docs/ and tests/ (~62% of files).
      * Cuts indexing time roughly in half on slow shared runners. */
     char cmd[1024];
     if (getenv("CI")) {
-        snprintf(cmd, sizeof(cmd),
-                 "git clone --depth=1 --branch 0.99.1 --quiet --filter=blob:none "
-                 "--sparse https://github.com/fastapi/fastapi.git '%s' 2>&1 && "
-                 "cd '%s' && git sparse-checkout set --no-cone '/*' '!/docs' '!/tests' 2>&1",
-                 g_repodir, g_repodir);
+        len = snprintf(
+            cmd, sizeof(cmd),
+            "git clone --depth=1 --branch 0.99.1 --quiet --filter=blob:none "
+            "--sparse https://github.com/fastapi/fastapi.git \"%s\" 2>&1 && "
+            "git -C \"%s\" sparse-checkout set --no-cone \"/*\" \"!/docs\" \"!/tests\" 2>&1",
+            g_repodir, g_repodir);
     } else {
-        snprintf(cmd, sizeof(cmd),
-                 "git clone --depth=1 --branch 0.99.1 --quiet "
-                 "https://github.com/fastapi/fastapi.git '%s' 2>&1",
-                 g_repodir);
+        len = snprintf(cmd, sizeof(cmd),
+                       "git clone --depth=1 --branch 0.99.1 --quiet "
+                       "https://github.com/fastapi/fastapi.git \"%s\" 2>&1",
+                       g_repodir);
     }
+    if (len < 0 || len >= (int)sizeof(cmd))
+        return -1;
     int rc = system(cmd);
     if (rc != 0) {
-        printf("  clone failed (rc=%d) — network offline?\n", rc);
+        printf("  FastAPI fixture checkout failed (rc=%d)\n", rc);
         return -1;
     }
 
@@ -233,14 +243,14 @@ static int incremental_setup(void) {
     if (!g_project)
         return -1;
 
-    const char *home = getenv("HOME");
-    if (!home)
-        home = "/tmp";
-    snprintf(g_dbpath, sizeof(g_dbpath), "%s/.cache/codebase-memory-mcp/%s.db", home, g_project);
-
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/codebase-memory-mcp", home);
-    cbm_mkdir(cache_dir);
+    const char *cache_dir = cbm_resolve_cache_dir();
+    if (!cache_dir)
+        return -1;
+    len = snprintf(g_dbpath, sizeof(g_dbpath), "%s/%s.db", cache_dir, g_project);
+    if (len < 0 || len >= (int)sizeof(g_dbpath)) {
+        g_dbpath[0] = '\0';
+        return -1;
+    }
 
     unlink(g_dbpath);
 
@@ -258,7 +268,7 @@ static void incremental_teardown(void) {
         cbm_mcp_server_free(g_srv);
         g_srv = NULL;
     }
-    if (g_project) {
+    if (g_project && g_dbpath[0]) {
         unlink(g_dbpath);
         char wal[520], shm[520];
         snprintf(wal, sizeof(wal), "%s-wal", g_dbpath);
@@ -269,7 +279,8 @@ static void incremental_teardown(void) {
     free(g_project);
     g_project = NULL;
 
-    th_rmtree(g_tmpdir);
+    if (g_tmpdir[0])
+        th_rmtree(g_tmpdir);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -2936,7 +2947,9 @@ TEST(tool_delete_and_verify) {
 
 SUITE(incremental) {
     if (incremental_setup() != 0) {
-        printf("  SETUP FAILED — skipping incremental tests (network?)\n");
+        incremental_teardown();
+        printf("  FAIL incremental: fixture setup failed\n");
+        tf_fail_count++;
         return;
     }
 

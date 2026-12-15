@@ -24,6 +24,7 @@
 #include <store/store.h>
 #include <pipeline/pipeline.h>
 #include <foundation/log.h>
+#include <foundation/platform.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -71,14 +72,17 @@ static cbm_store_t *lang_open_indexed(LangProj *lp) {
     if (!lp->project) {
         return NULL;
     }
-    const char *home = getenv("HOME");
-    if (!home) {
-        home = "/tmp";
+    /* Match the server's cache override as well as the default HOME path. */
+    const char *cache_dir = cbm_resolve_cache_dir();
+    if (!cache_dir) {
+        cache_dir = cbm_tmpdir();
     }
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/codebase-memory-mcp", home);
-    cbm_mkdir(cache_dir);
-    snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", cache_dir, lp->project);
+    cbm_mkdir_p(cache_dir, 0755);
+    int len = snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", cache_dir, lp->project);
+    if (len < 0 || (size_t)len >= sizeof(lp->dbpath)) {
+        lp->dbpath[0] = '\0';
+        return NULL;
+    }
     unlink(lp->dbpath);
     lp->srv = cbm_mcp_server_new(NULL);
     if (!lp->srv) {

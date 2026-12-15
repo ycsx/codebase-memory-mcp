@@ -190,27 +190,6 @@ static int inject_callee_tokens(const char *name, char **tokens, int count, int 
     return count;
 }
 
-/* Walk the outbound CALLS edges of n and inject tokens for each target. */
-static int inject_calls_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf,
-                                       char **tokens, int count, int max_tokens) {
-    if (!gbuf) {
-        return count;
-    }
-    const cbm_gbuf_edge_t **edges = NULL;
-    int ec = 0;
-    if (cbm_gbuf_find_edges_by_source_type(gbuf, n->id, "CALLS", &edges, &ec) != 0) {
-        return count;
-    }
-    for (int e = 0; e < ec && count < max_tokens; e++) {
-        const cbm_gbuf_node_t *t = cbm_gbuf_find_by_id(gbuf, edges[e]->target_id);
-        if (!t || !t->name) {
-            continue;
-        }
-        count = inject_callee_tokens(t->name, tokens, count, max_tokens);
-    }
-    return count;
-}
-
 /* Inject tokens from decorator annotations (@route, @middleware, @pytest.*). */
 static int inject_decorator_tokens(const char *decs, char **tokens, int count, int max_tokens) {
     if (!decs) {
@@ -259,8 +238,8 @@ static int inject_name_pattern_tokens(const char *name, char **tokens, int count
     return count;
 }
 
-static int inject_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, char **tokens,
-                                 int count, int max_tokens) {
+static int inject_pattern_tokens(const cbm_gbuf_node_t *n, const char *const *callees,
+                                 int num_callees, char **tokens, int count, int max_tokens) {
     if (!n || count >= max_tokens) {
         return count;
     }
@@ -275,7 +254,11 @@ static int inject_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbu
                                           : NULL;
 
     count = inject_body_pattern_tokens(bt, tokens, count, max_tokens);
-    count = inject_calls_pattern_tokens(n, gbuf, tokens, count, max_tokens);
+    /* The order affects both truncation and context windows in the corpus.
+     * Reuse the same canonical list as ordinary call-name tokens. */
+    for (int i = 0; i < num_callees && count < max_tokens; i++) {
+        count = inject_callee_tokens(callees[i], tokens, count, max_tokens);
+    }
     count = inject_decorator_tokens(decs, tokens, count, max_tokens);
     count = inject_name_pattern_tokens(n->name, tokens, count, max_tokens);
     return count;
@@ -403,9 +386,6 @@ static int tokenize_json_array_field(const char *json, const char *key, char **t
     return count;
 }
 
-/* Walk the CALLS edges rooted at n (either outbound or inbound depending on
- * `outbound`) and tokenize the names of the target/source nodes.  Caller-side
- * caps via max_tokens and MAX_CALLEES. */
 static int cmp_name_ptr(const void *pa, const void *pb) {
     const char *a = *(const char *const *)pa;
     const char *b = *(const char *const *)pb;
@@ -445,20 +425,11 @@ static const char **collect_sorted_call_neighbors(const cbm_gbuf_t *gbuf, int64_
     return names;
 }
 
-static int tokenize_call_neighbors(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, bool outbound,
-                                   char **tokens, int count, int max_tokens) {
-    if (!gbuf || count >= max_tokens) {
-        return count;
-    }
-    int nn = 0;
-    const char **names = collect_sorted_call_neighbors(gbuf, n->id, outbound, &nn);
-    if (!names) {
-        return count;
-    }
+static int tokenize_call_neighbors(const char *const *names, int nn, char **tokens, int count,
+                                   int max_tokens) {
     for (int e = 0; e < nn && e < MAX_CALLEES && count < max_tokens; e++) {
         count += cbm_sem_tokenize(names[e], tokens + count, max_tokens - count);
     }
-    free((void *)names);
     return count;
 }
 
@@ -487,11 +458,22 @@ static int tokenize_node(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbuf, char 
             tokenize_json_array_field(n->properties_json, "decorators", tokens, count, max_tokens);
         count = tokenize_json_string_field(n->properties_json, "bt", tokens, count, max_tokens);
     }
-    count = tokenize_call_neighbors(n, gbuf, /*outbound=*/true, tokens, count, max_tokens);
+    if (!gbuf || count >= max_tokens) {
+        return count;
+    }
+    int num_callees = 0;
+    const char **callees = collect_sorted_call_neighbors(gbuf, n->id, true, &num_callees);
+    count = tokenize_call_neighbors(callees, num_callees, tokens, count, max_tokens);
 
-    /* Caller names: what CALLS this function (contextual vocabulary).
-     * Functions called by error handlers inherit "error" context. */
-    count = tokenize_call_neighbors(n, gbuf, /*outbound=*/false, tokens, count, max_tokens);
+    /* Caller names provide context, e.g. calls from error handlers. */
+    if (count < max_tokens) {
+        int num_callers = 0;
+        const char **callers = collect_sorted_call_neighbors(gbuf, n->id, false, &num_callers);
+        count = tokenize_call_neighbors(callers, num_callers, tokens, count, max_tokens);
+        free(callers);
+    }
+    count = inject_pattern_tokens(n, callees, num_callees, tokens, count, max_tokens);
+    free(callees);
     return count;
 }
 
@@ -623,7 +605,6 @@ static void tokenize_worker(int worker_id, void *ctx_ptr) {
          * the previous stack-local relay pattern. */
         char **dst = &tc->all_tokens[(ptrdiff_t)f * CBM_SEM_MAX_TOKENS];
         int count = tokenize_node(n, tc->gbuf, dst, CBM_SEM_MAX_TOKENS);
-        count = inject_pattern_tokens(n, tc->gbuf, dst, count, CBM_SEM_MAX_TOKENS);
         if (tc->pools && tc->pools[worker_id]) {
             CBMHashTable *pool = tc->pools[worker_id];
             for (int t = 0; t < count; t++) {

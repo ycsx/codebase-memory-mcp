@@ -251,6 +251,7 @@ typedef struct {
     bool is_method;                     // method/member call with a non-self receiver. Perl:
                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
                                         // x.foo() whose receiver is not this/super. Default false.
+    bool callee_is_locally_bound;       // A bare call shadows a weak project-wide name match.
 } CBMCall;
 
 typedef struct {

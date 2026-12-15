@@ -263,6 +263,10 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
  * Pure; unit-tested in test_registry.c. */
 bool cbm_tsjs_suppress_weak_method_match(bool is_tsjs, bool is_method, const char *strategy);
 
+/* Bare calls to local values (parameters, hook results) must not bind to
+ * unrelated definitions by short name. Keep import, module and LSP evidence. */
+bool cbm_tsjs_suppress_weak_local_call(bool locally_bound, const char *strategy);
+
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
 

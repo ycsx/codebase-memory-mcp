@@ -1578,6 +1578,44 @@ static const cbm_gbuf_node_t *es_module_at_path(const cbm_pipeline_ctx_t *ctx, c
     return NULL;
 }
 
+static const cbm_gbuf_node_t *namespace_target(const cbm_gbuf_t *gbuf, const CBMHashTable *map,
+                                               const char *source_file_qn, char *norm) {
+    char *brace = strchr(norm, '{');
+    if (brace) {
+        *brace = '\0'; /* drop a grouped import's member list */
+    }
+    char *as = strstr(norm, " as ");
+    if (as) {
+        *as = '\0';
+    }
+    cbm_pipeline_normalize_namespace(norm);
+    size_t n = strlen(norm);
+    while (n && (norm[n - 1] == '*' || norm[n - 1] == '.' || norm[n - 1] == ' ')) {
+        norm[--n] = '\0';
+    }
+    for (;;) {
+        /* Preserve discovery order, skipping the importer and any file not
+         * present in the current graph before trying the parent namespace. */
+        int count = 0;
+        const char *const *files = cbm_pipeline_namespace_files(map, norm, &count);
+        for (int i = 0; i < count; i++) {
+            const char *qn = files[i];
+            if (source_file_qn && strcmp(source_file_qn, qn) == 0) {
+                continue;
+            }
+            const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, qn);
+            if (node) {
+                return node;
+            }
+        }
+        char *dot = strrchr(norm, '.');
+        if (!dot) {
+            return NULL;
+        }
+        *dot = '\0';
+    }
+}
+
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
@@ -1650,64 +1688,18 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
      * shorter prefixes (dropping the trailing member segment) so both a bare
      * namespace import and a member import resolve to the declaring file. */
     if (namespace_map) {
-        /* Normalize separators to '.' for namespace keys (PHP uses '\\').
-         * Strip decorations first so `com.example.Util as U`, `crate::ops::*`
-         * and `App\Utils\{A, B}` reduce to a clean dotted path. */
-        char norm[1024];
-        snprintf(norm, sizeof(norm), "%s", imp->module_path);
-        char *brace = strchr(norm, '{');
-        if (brace) {
-            *brace = '\0'; /* drop the group; the prefix is the namespace */
-        }
-        char *as = strstr(norm, " as ");
-        if (as) {
-            *as = '\0';
-        }
-        for (char *p = norm; *p; p++) {
-            if (*p == '\\' || *p == ':' || *p == '/') {
-                *p = '.';
+        char buf[CBM_SZ_1K];
+        size_t size = strlen(imp->module_path) + 1;
+        char *norm = size <= sizeof(buf) ? buf : malloc(size);
+        if (norm) {
+            memcpy(norm, imp->module_path, size);
+            target = namespace_target(ctx->gbuf, namespace_map, source_file_qn, norm);
+            if (norm != buf) {
+                free(norm);
             }
-        }
-        /* Strip trailing glob/separator noise. */
-        size_t nl = strlen(norm);
-        while (nl > 0 && (norm[nl - 1] == '*' || norm[nl - 1] == '.' || norm[nl - 1] == ' ')) {
-            norm[--nl] = '\0';
-        }
-        /* Collapse any "::"-induced empty segments ("a..b" → "a.b"). */
-        for (;;) {
-            char *dd = strstr(norm, "..");
-            if (!dd) {
-                break;
+            if (target) {
+                return target;
             }
-            memmove(dd, dd + 1, strlen(dd + 1) + 1);
-        }
-        for (;;) {
-            /* The map value is a '\n'-delimited list of __file__ QNs declaring
-             * this namespace. Return the FIRST that is not the importing file,
-             * so a same-package wildcard import (`import com.example.*` from a
-             * file that is itself in com.example) resolves to a sibling — and
-             * deterministically, independent of file-iteration order across
-             * platforms (amd64 vs arm64). */
-            const char *list = (const char *)cbm_ht_get(namespace_map, norm);
-            for (const char *seg = list; seg && *seg;) {
-                const char *eol = strchr(seg, '\n');
-                size_t len = eol ? (size_t)(eol - seg) : strlen(seg);
-                char qbuf[1024];
-                if (len > 0 && len < sizeof(qbuf)) {
-                    memcpy(qbuf, seg, len);
-                    qbuf[len] = '\0';
-                    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, qbuf);
-                    if (n && (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0)) {
-                        return n;
-                    }
-                }
-                seg = eol ? eol + 1 : NULL;
-            }
-            char *dot = strrchr(norm, '.');
-            if (!dot) {
-                break;
-            }
-            *dot = '\0';
         }
     }
 
@@ -2065,6 +2057,47 @@ int64_t cbm_pipeline_upsert_java_external_call(const cbm_gbuf_t *lookup_gbuf, cb
                                 properties);
 }
 
+/* Only the serial registration/history phases mutate File properties.
+ * If a read or allocation fails the existing object stays intact. */
+void cbm_pipeline_update_file_metadata(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *node,
+                                       const char *package_name,
+                                       const cbm_file_temporal_t *history) {
+    const char *json =
+        node->properties_json && node->properties_json[0] ? node->properties_json : "{}";
+    yyjson_doc *src = yyjson_read(json, strlen(json), 0);
+    yyjson_val *root = yyjson_doc_get_root(src);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(src);
+        return;
+    }
+    yyjson_mut_doc *doc = yyjson_doc_mut_copy(src, NULL);
+    yyjson_mut_val *obj = yyjson_mut_doc_get_root(doc);
+    bool ok = obj != NULL;
+    if (ok && package_name) {
+        yyjson_mut_obj_remove_key(obj, "package");
+        ok = yyjson_mut_obj_add_str(doc, obj, "package", package_name);
+    }
+    if (ok && history) {
+        if (!yyjson_obj_get(root, "extension")) {
+            const char *slash = strrchr(history->file_path, '/');
+            const char *ext = strrchr(slash ? slash + 1 : history->file_path, '.');
+            ok = yyjson_mut_obj_add_str(doc, obj, "extension", ext ? ext : "");
+        }
+        yyjson_mut_obj_remove_key(obj, "last_modified");
+        yyjson_mut_obj_remove_key(obj, "change_count");
+        ok = ok && yyjson_mut_obj_add_sint(doc, obj, "last_modified", history->last_modified) &&
+             yyjson_mut_obj_add_sint(doc, obj, "change_count", history->change_count);
+    }
+    char *merged = ok ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    if (merged) {
+        cbm_gbuf_upsert_node(gbuf, node->label, node->name, node->qualified_name, node->file_path,
+                             node->start_line, node->end_line, merged);
+        free(merged);
+    }
+    yyjson_mut_doc_free(doc);
+    yyjson_doc_free(src);
+}
+
 int cbm_pipeline_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
                                      const char *rel, CBMHashTable *namespace_map) {
     if (!ctx || !ctx->gbuf || !result || !rel) {
@@ -2076,6 +2109,11 @@ int cbm_pipeline_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResul
     if (!source_node) {
         free(file_qn);
         return 0;
+    }
+
+    if (result->namespace_name && result->namespace_name[0] &&
+        (ends_with(rel, ".java") || ends_with(rel, ".kt"))) {
+        cbm_pipeline_update_file_metadata(ctx->gbuf, source_node, result->namespace_name, NULL);
     }
 
     for (int j = 0; j < result->imports.count; j++) {
@@ -2117,82 +2155,4 @@ int cbm_pipeline_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResul
     }
     free(file_qn);
     return count;
-}
-
-/* ── Namespace map ───────────────────────────────────────────────── */
-
-CBMHashTable *cbm_pipeline_namespace_map_build(const char *project_name,
-                                               CBMFileResult *const *results,
-                                               const char *const *rels, int count) {
-    CBMHashTable *map = NULL;
-    for (int i = 0; i < count; i++) {
-        const CBMFileResult *r = results[i];
-        if (!r || !r->namespace_name || !r->namespace_name[0] || !rels[i]) {
-            continue;
-        }
-        if (!map) {
-            map = cbm_ht_create(CBM_SZ_64);
-            if (!map) {
-                return NULL;
-            }
-        }
-        char *file_qn = cbm_pipeline_fqn_compute(project_name, rels[i], "__file__");
-        if (!file_qn) {
-            continue;
-        }
-        /* Normalize the namespace key to dot-separated form so it matches the
-         * dot-normalized lookups in cbm_pipeline_resolve_import_node (PHP uses
-         * '\\', some grammars '::' or '/'). */
-        char *key = strdup(r->namespace_name);
-        if (!key) {
-            free(file_qn);
-            continue;
-        }
-        for (char *p = key; *p; p++) {
-            if (*p == '\\' || *p == ':' || *p == '/') {
-                *p = '.';
-            }
-        }
-        /* Store ALL files declaring a namespace as a '\n'-delimited list so the
-         * resolver can pick a non-importer sibling (see resolve loop). The hash
-         * table does not copy keys, so the strdup'd key is owned by the map and
-         * freed in ns_map_free_entry. */
-        if (!cbm_ht_has(map, key)) {
-            cbm_ht_set(map, key, file_qn); /* map owns key + file_qn */
-        } else {
-            /* Append to the existing list. Re-key with the STORED key pointer
-             * (not our fresh strdup) so the map's key pointer never changes —
-             * otherwise Verstable would adopt the new key and our free(key)
-             * below would free the live key (use-after-free). */
-            const char *stored_key = cbm_ht_get_key(map, key);
-            const char *cur = (const char *)cbm_ht_get(map, key);
-            char *combined = NULL;
-            if (stored_key && cur) {
-                size_t need = strlen(cur) + 1 + strlen(file_qn) + 1;
-                combined = malloc(need);
-                if (combined) {
-                    snprintf(combined, need, "%s\n%s", cur, file_qn);
-                    void *prev = cbm_ht_set(map, stored_key, combined);
-                    free(prev); /* old value string */
-                }
-            }
-            free(key);     /* our fresh strdup — never stored */
-            free(file_qn); /* content copied into combined */
-        }
-    }
-    return map;
-}
-
-static void ns_map_free_entry(const char *key, void *value, void *ud) {
-    (void)ud;
-    free((void *)key); /* strdup'd in cbm_pipeline_namespace_map_build */
-    free(value);
-}
-
-void cbm_pipeline_namespace_map_free(CBMHashTable *map) {
-    if (!map) {
-        return;
-    }
-    cbm_ht_foreach(map, ns_map_free_entry, NULL);
-    cbm_ht_free(map);
 }

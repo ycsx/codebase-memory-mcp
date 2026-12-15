@@ -363,6 +363,18 @@ static void calls_emit_edge(cbm_gbuf_t *gbuf, int64_t src, int64_t tgt, const ch
     cbm_gbuf_insert_edge(gbuf, src, tgt, type, props);
 }
 
+static void calls_emit_plain(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
+                             const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                             const cbm_resolution_t *res) {
+    char esc_c[CBM_SZ_256];
+    cbm_json_escape(esc_c, sizeof(esc_c), call->callee_name);
+    char props[CBM_SZ_512];
+    snprintf(props, sizeof(props),
+             "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d}", esc_c,
+             res->confidence, res->strategy ? res->strategy : "unknown", res->candidate_count);
+    calls_emit_edge(ctx->gbuf, source->id, target->id, "CALLS", props, sizeof(props), call);
+}
+
 static void emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                  const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
                                  const cbm_resolution_t *res, cbm_svc_kind_t svc,
@@ -381,17 +393,9 @@ static void emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
          * substring coincidence in the resolved QN (e.g. "SalesforceRestClient"
          * matches the "RestClient" HTTP lib). Emit a plain CALLS edge — unless a
          * weak TS/JS member-call match should be suppressed (#592/#606). */
-        if (suppress_plain_calls) {
-            return;
+        if (target && !suppress_plain_calls) {
+            calls_emit_plain(ctx, call, source, target, res);
         }
-        char esc_callee[CBM_SZ_256];
-        cbm_json_escape(esc_callee, sizeof(esc_callee), call->callee_name);
-        char props[CBM_SZ_512];
-        snprintf(props, sizeof(props),
-                 "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d}",
-                 esc_callee, res->confidence, res->strategy ? res->strategy : "unknown",
-                 res->candidate_count);
-        calls_emit_edge(ctx->gbuf, source->id, target->id, "CALLS", props, sizeof(props), call);
         return;
     }
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
@@ -477,14 +481,7 @@ static void emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     if (suppress_plain_calls) {
         return; /* weak TS/JS member-call match with an unresolved receiver (#606) */
     }
-    char esc_c2[CBM_SZ_256];
-    cbm_json_escape(esc_c2, sizeof(esc_c2), call->callee_name);
-    char props[CBM_SZ_512];
-    snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d}",
-             esc_c2, res->confidence, res->strategy ? res->strategy : "unknown",
-             res->candidate_count);
-    calls_emit_edge(ctx->gbuf, source->id, target->id, "CALLS", props, sizeof(props), call);
+    calls_emit_plain(ctx, call, source, target, res);
 }
 
 /* Find source node for a call: enclosing function or file node. */
@@ -508,11 +505,59 @@ static const cbm_gbuf_node_t *calls_find_source(cbm_pipeline_ctx_t *ctx, const c
     return src;
 }
 
+/* The package may be aliased. Only inspect imports for request-shaped calls.
+ * A registered route or a variable receiver without a matching import keeps
+ * the ordinary service and registry rules. */
+cbm_go_http_binding_t cbm_pipeline_go_http_binding(const CBMImportArray *imports,
+                                                   const CBMCall *call) {
+    cbm_go_http_binding_t binding = {0};
+    if (!call->first_string_arg || !call->callee_name || call->is_route_registration) {
+        return binding;
+    }
+    const char *dot = strchr(call->callee_name, '.');
+    if (!dot || dot == call->callee_name) {
+        return binding;
+    }
+    const char *verb = dot + 1;
+    static const char client[] = "DefaultClient.";
+    if (strncmp(verb, client, sizeof(client) - 1) == 0) {
+        verb += sizeof(client) - 1;
+    }
+    const char *method = NULL;
+    if (strcmp(verb, "Get") == 0) {
+        method = "GET";
+    } else if (strcmp(verb, "Post") == 0 || strcmp(verb, "PostForm") == 0) {
+        method = "POST";
+    } else if (strcmp(verb, "Head") == 0) {
+        method = "HEAD";
+    } else {
+        return binding;
+    }
+    size_t len = (size_t)(dot - call->callee_name);
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || !imp->module_path || strlen(imp->local_name) != len ||
+            strncmp(imp->local_name, call->callee_name, len) != 0) {
+            continue;
+        }
+        if (strcmp(imp->module_path, "net/http") == 0) {
+            char url[CBM_SZ_1K];
+            if (cbm_service_pattern_normalize_http_url(call->first_string_arg, url, sizeof(url))) {
+                binding.method = method;
+            }
+        } else if (strcmp(imp->local_name, "http") == 0) {
+            binding.shadowed = true;
+        }
+        break;
+    }
+    return binding;
+}
+
 /* Resolve one call and emit the appropriate edge. Returns 1 if resolved, 0 if not. */
 static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
-                               const CBMResolvedCallArray *lsp_calls, const char *rel,
-                               const char *module_qn, const char **imp_keys, const char **imp_vals,
-                               int imp_count, CBMLanguage lang) {
+                               const CBMImportArray *imports, const CBMResolvedCallArray *lsp_calls,
+                               const char *rel, const char *module_qn, const char **imp_keys,
+                               const char **imp_vals, int imp_count, CBMLanguage lang) {
     const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, call->enclosing_func_qn);
     if (!source_node) {
         return 0;
@@ -525,6 +570,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
                                         .candidate_count = 1};
         emit_http_async_edge(ctx, call, source_node, NULL, &wrapper_res, CBM_SVC_HTTP, false);
         return SKIP_ONE;
+    }
+
+    cbm_go_http_binding_t go = {0};
+    if (lang == CBM_LANG_GO) {
+        go = cbm_pipeline_go_http_binding(imports, call);
     }
 
     /* LSP-resolved calls take precedence over registry-textual matching.
@@ -542,10 +592,24 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
             res.confidence = lsp->confidence;
             res.strategy = lsp->strategy;
             res.candidate_count = 1;
-            emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, imp_keys,
-                                 imp_vals, imp_count, false);
+            if (go.shadowed) {
+                calls_emit_plain(ctx, call, source_node, target_node, &res);
+            } else {
+                emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, imp_keys,
+                                     imp_vals, imp_count, false);
+            }
             return SKIP_ONE;
         }
+    }
+
+    if (go.method) {
+        CBMCall client = *call;
+        client.http_method = go.method;
+        cbm_resolution_t svc_res = {.qualified_name = call->callee_name,
+                                    .confidence = PC_SVC_PATTERN_CONF,
+                                    .strategy = "import_binding"};
+        emit_http_async_edge(ctx, &client, source_node, NULL, &svc_res, CBM_SVC_HTTP, false);
+        return SKIP_ONE;
     }
 
     /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the service
@@ -556,7 +620,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
      * service checks below miss it and the call is dropped. Detect it on the
      * callee_name FIRST so the HTTP_CALLS/ASYNC_CALLS edge is emitted regardless
      * (target is a synthesized route node, not the unindexed library). (#523) */
-    cbm_svc_kind_t csvc = cbm_service_pattern_match(call->callee_name);
+    cbm_svc_kind_t csvc = go.shadowed ? CBM_SVC_NONE : cbm_service_pattern_match(call->callee_name);
     if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
         const char *cu = call->first_string_arg;
         char normalized_url[CBM_SZ_1K];
@@ -575,6 +639,15 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
 
     cbm_resolution_t res = cbm_registry_resolve(ctx->registry, call->callee_name, module_qn,
                                                 imp_keys, imp_vals, imp_count);
+    if (go.shadowed) {
+        const cbm_gbuf_node_t *target =
+            res.qualified_name ? cbm_gbuf_find_by_qn(ctx->gbuf, res.qualified_name) : NULL;
+        if (!target || source_node->id == target->id) {
+            return 0;
+        }
+        calls_emit_plain(ctx, call, source_node, target, &res);
+        return SKIP_ONE;
+    }
     if (lang == CBM_LANG_JAVA) {
         int64_t external_id = cbm_pipeline_upsert_java_external_call(
             ctx->gbuf, ctx->gbuf, call->callee_name, imp_keys, imp_vals, imp_count);
@@ -665,7 +738,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call,
     bool is_tsjs =
         lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
     bool tsjs_drop_plain_call =
-        cbm_tsjs_suppress_weak_method_match(is_tsjs, call->is_method, res.strategy);
+        cbm_tsjs_suppress_weak_method_match(is_tsjs, call->is_method, res.strategy) ||
+        cbm_tsjs_suppress_weak_local_call(call->callee_is_locally_bound, res.strategy);
 
     /* Service-pattern HTTP/ASYNC calls to an EXTERNAL client library (e.g.
      * `requests.get("/api/orders/{id}")`) resolve to a QN containing the library
@@ -856,8 +930,8 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
                 continue;
             }
             total_calls++;
-            if (resolve_single_call(ctx, call, &result->resolved_calls, rel, module_qn, imp_keys,
-                                    imp_vals, imp_count, files[i].language)) {
+            if (resolve_single_call(ctx, call, &result->imports, &result->resolved_calls, rel,
+                                    module_qn, imp_keys, imp_vals, imp_count, files[i].language)) {
                 resolved++;
             } else {
                 unresolved++;
@@ -876,7 +950,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
                  itoa_log(errors));
 
     /* Additional pattern-based edge passes run after normal call resolution */
-    cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+    cbm_pipeline_pass_fastapi_depends(ctx, files, file_count, ctx->result_cache);
 
     return 0;
 }
@@ -966,7 +1040,10 @@ static bool file_has_depends_call(const CBMFileResult *result) {
 }
 
 void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
-                                       int file_count) {
+                                       int file_count, CBMFileResult *const *cache) {
+    if (!cache) {
+        return;
+    }
     cbm_regex_t depends_re;
     if (cbm_regcomp(&depends_re, "Depends\\(([A-Za-z_][A-Za-z0-9_.]*)", CBM_REG_EXTENDED) != 0) {
         return;
@@ -981,7 +1058,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
             break;
         }
 
-        CBMFileResult *result = ctx->result_cache ? ctx->result_cache[i] : NULL;
+        CBMFileResult *result = cache[i];
         if (!result || !file_has_depends_call(result)) {
             continue;
         }

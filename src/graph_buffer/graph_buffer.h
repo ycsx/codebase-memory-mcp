@@ -97,6 +97,13 @@ int64_t cbm_gbuf_next_id(const cbm_gbuf_t *gb);
 /* Set the next ID counter. Used after merging worker gbufs to sync the main counter. */
 void cbm_gbuf_set_next_id(cbm_gbuf_t *gb, int64_t next_id);
 
+/* Delete matching nodes and incident edges in a single batch. Pointers to
+ * removed nodes/edges become invalid. The predicate must not mutate the buffer.
+ * Returns the number of deleted nodes, or -1 on invalid arguments. */
+typedef bool (*cbm_gbuf_node_predicate_fn)(const cbm_gbuf_node_t *node, const void *userdata);
+int cbm_gbuf_delete_nodes_if(cbm_gbuf_t *gb, cbm_gbuf_node_predicate_fn predicate,
+                             const void *userdata);
+
 /* Delete all nodes with a label. Cascade-deletes referencing edges. */
 int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label);
 
@@ -146,10 +153,14 @@ int cbm_gbuf_edge_count_by_type(const cbm_gbuf_t *gb, const char *type);
 /* Delete all edges of a type. */
 int cbm_gbuf_delete_edges_by_type(cbm_gbuf_t *gb, const char *type);
 
+/* Invalidate two related edge sets in one pass. The second type may be NULL. */
+int cbm_gbuf_delete_edge_types(cbm_gbuf_t *gb, const char *type, const char *other);
+
 /* Delete matching edges without changing unrelated producers' edges.
  * The predicate must not mutate the buffer. Returns the deleted count, or -1. */
-typedef bool (*cbm_gbuf_edge_predicate_fn)(const cbm_gbuf_edge_t *edge, void *userdata);
-int cbm_gbuf_delete_edges_if(cbm_gbuf_t *gb, cbm_gbuf_edge_predicate_fn predicate, void *userdata);
+typedef bool (*cbm_gbuf_edge_predicate_fn)(const cbm_gbuf_edge_t *edge, const void *userdata);
+int cbm_gbuf_delete_edges_if(cbm_gbuf_t *gb, cbm_gbuf_edge_predicate_fn predicate,
+                             const void *userdata);
 
 /* ── Vector storage (for semantic embeddings) ───────────────────── */
 

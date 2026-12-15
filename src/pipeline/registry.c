@@ -168,7 +168,10 @@ static const char *best_by_import_distance(const char **candidates, int count,
     int best_score = CBM_NOT_FOUND;
     for (int i = 0; i < count; i++) {
         int score = candidate_score(candidates[i], module_qn);
-        if (score > best_score) {
+        /* Worker merge and incremental seeding can register the same
+         * candidates in different orders. Break equal scores by full QN. */
+        if (score > best_score ||
+            (score == best_score && best && strcmp(candidates[i], best) < 0)) {
             best_score = score;
             best = candidates[i];
         }
@@ -453,6 +456,11 @@ bool cbm_tsjs_suppress_weak_method_match(bool is_tsjs, bool is_method, const cha
      * lsp_* — is a receiver- or import-aware match and is KEPT. */
     return strcmp(strategy, "suffix_match") == 0 || strcmp(strategy, "unique_name") == 0 ||
            strcmp(strategy, "field_type_hint") == 0 || strcmp(strategy, "fuzzy") == 0;
+}
+
+bool cbm_tsjs_suppress_weak_local_call(bool locally_bound, const char *strategy) {
+    return locally_bound && strategy &&
+           (strcmp(strategy, "unique_name") == 0 || strcmp(strategy, "suffix_match") == 0);
 }
 
 /* ── Lifecycle ──────────────────────────────────────────────────── */

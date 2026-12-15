@@ -195,8 +195,8 @@ TEST(document_links_deleted_target_disappears) {
     PASS();
 }
 
-static bool document_test_delete_predicate(const cbm_gbuf_edge_t *edge, void *userdata) {
-    return edge->target_id == *(int64_t *)userdata && strcmp(edge->type, "REFERENCES") == 0;
+static bool document_test_delete_predicate(const cbm_gbuf_edge_t *edge, const void *userdata) {
+    return edge->target_id == *(const int64_t *)userdata && strcmp(edge->type, "REFERENCES") == 0;
 }
 
 TEST(document_links_selective_delete_indexes) {

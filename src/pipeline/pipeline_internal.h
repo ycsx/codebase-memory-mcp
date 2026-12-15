@@ -204,6 +204,10 @@ CBMHashTable *cbm_pipeline_namespace_map_build(const char *project_name,
                                                CBMFileResult *const *results,
                                                const char *const *rels, int count);
 void cbm_pipeline_namespace_map_free(CBMHashTable *map);
+void cbm_pipeline_normalize_namespace(char *name);
+/* Borrow the matching file QNs in discovery order until the map is freed. */
+const char *const *cbm_pipeline_namespace_files(const CBMHashTable *map, const char *key,
+                                                int *count);
 
 /* Parse a manifest file and collect pkg entries. Returns true if basename matched. */
 bool cbm_pkgmap_try_parse(const char *basename, const char *rel_path, const char *source,
@@ -270,6 +274,25 @@ typedef struct {
     int change_count;
     long long last_modified; /* unix epoch of most recent commit */
 } cbm_file_temporal_t;
+
+/* Preserve independent File properties when adding package or history data. */
+void cbm_pipeline_update_file_metadata(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *node,
+                                       const char *package_name,
+                                       const cbm_file_temporal_t *history);
+
+typedef struct {
+    const cbm_registry_t *registry;
+    const cbm_gbuf_t *gbuf;
+    const char *project;
+    const CBMImportArray *java_imports;
+    const char *module_qn;
+    const char **imp_keys;
+    const char **imp_vals;
+    int imp_count;
+} cbm_base_scope_t;
+
+int cbm_semantic_base_edges(const cbm_base_scope_t *scope, cbm_gbuf_t *edges,
+                            const CBMDefinition *def, const cbm_gbuf_node_t *node);
 
 /* Compute change coupling from commit history.
  * Returns number of couplings written to out (up to max_out).
@@ -563,6 +586,14 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
 
 int cbm_pipeline_pass_k8s(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
 
+/* An explicit Go import can identify the standard client or shadow its name. */
+typedef struct {
+    const char *method;
+    bool shadowed;
+} cbm_go_http_binding_t;
+cbm_go_http_binding_t cbm_pipeline_go_http_binding(const CBMImportArray *imports,
+                                                   const CBMCall *call);
+
 int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
 
 /* Cross-file LSP type-aware call resolution pass. Augments per-file
@@ -573,7 +604,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
 
 /* Sub-passes called from pass_calls: pattern-based edge extraction */
 void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
-                                       int file_count);
+                                       int file_count, CBMFileResult *const *cache);
 
 int cbm_pipeline_pass_usages(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
 
@@ -643,6 +674,17 @@ typedef struct {
 int cbm_scan_project_env_urls(const char *root_path, cbm_env_binding_t *out, int max_out);
 int cbm_scan_project_env_urls_excluded(const char *root_path, cbm_env_binding_t *out, int max_out,
                                        char **excluded_dirs, int excluded_count);
+
+/* Rebuild an existing project in a private file, publish by SQLite backup,
+ * then discard the stage even on failure. */
+char *cbm_pipeline_create_stage(const char *db_path);
+void cbm_pipeline_discard_stage(char *path);
+int cbm_pipeline_publish_stage(const char *db_path, cbm_store_t *staged, const char *project);
+int cbm_pipeline_backfill_fts(cbm_store_t *store);
+
+/* Shared structure pass for a full graph or the changed files of an incremental run. */
+int cbm_pipeline_pass_structure(const cbm_pipeline_t *p, cbm_gbuf_t *gb,
+                                const cbm_file_info_t *files, int file_count);
 
 /* ── Incremental pipeline (pipeline_incremental.c) ───────────────── */
 

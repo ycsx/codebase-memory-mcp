@@ -827,7 +827,35 @@ TEST(resolve_import_map_alias_with_suffix_hits_method) {
     PASS();
 }
 
+TEST(tsjs_local_binding_rejects_only_weak_name_guesses) {
+    ASSERT_TRUE(cbm_tsjs_suppress_weak_local_call(true, "unique_name"));
+    ASSERT_TRUE(cbm_tsjs_suppress_weak_local_call(true, "suffix_match"));
+    ASSERT_FALSE(cbm_tsjs_suppress_weak_local_call(false, "unique_name"));
+    ASSERT_FALSE(cbm_tsjs_suppress_weak_local_call(true, "same_module"));
+    ASSERT_FALSE(cbm_tsjs_suppress_weak_local_call(true, "import_map"));
+    ASSERT_FALSE(cbm_tsjs_suppress_weak_local_call(true, "lsp_ts_method"));
+    ASSERT_FALSE(cbm_tsjs_suppress_weak_local_call(true, NULL));
+    PASS();
+}
+
+TEST(registry_equal_distance_stable_under_reverse_registration) {
+    const char *qns[] = {"libA.io.finish", "libB.io.finish"};
+    for (int first = 0; first < 2; first++) {
+        cbm_registry_t *r = cbm_registry_new();
+        cbm_registry_add(r, "finish", qns[first], "Function");
+        cbm_registry_add(r, "finish", qns[1 - first], "Function");
+        cbm_resolution_t res = cbm_registry_resolve(r, "finish", "consumer.main", NULL, NULL, 0);
+        ASSERT_STR_EQ(res.qualified_name, qns[0]);
+        ASSERT_STR_EQ(res.strategy, "suffix_match");
+        ASSERT_EQ(res.candidate_count, 2);
+        cbm_registry_free(r);
+    }
+    PASS();
+}
+
 SUITE(registry) {
+    RUN_TEST(registry_equal_distance_stable_under_reverse_registration);
+    RUN_TEST(tsjs_local_binding_rejects_only_weak_name_guesses);
     /* FQN */
     RUN_TEST(fqn_simple);
     RUN_TEST(fqn_no_name);

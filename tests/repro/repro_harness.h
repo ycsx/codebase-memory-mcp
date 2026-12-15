@@ -15,6 +15,7 @@
 #define REPRO_HARNESS_H
 
 #include <foundation/compat.h>
+#include <foundation/platform.h>
 #include "test_helpers.h" /* th_rmtree */
 #include "cbm.h"
 #include <mcp/mcp.h>
@@ -48,36 +49,50 @@ static inline void rh_to_fwd_slashes(char *p) {
     }
 }
 
-/* Index lp->tmpdir (already populated) via the production index_repository flow
- * and open the resulting graph DB (NULL on failure). */
-static inline cbm_store_t *rh_open_indexed(RProj *lp) {
-    lp->project = cbm_project_name_from_path(lp->tmpdir);
-    if (!lp->project)
-        return NULL;
-    const char *home = getenv("HOME");
-    if (!home)
-        home = "/tmp";
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/codebase-memory-mcp", home);
-    cbm_mkdir(cache_dir);
-    snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", cache_dir, lp->project);
+static inline bool rh_prepare_db(RProj *lp) {
+    const char *dir = cbm_resolve_cache_dir();
+    if (!dir || !lp->project) {
+        return false;
+    }
+    int n = snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", dir, lp->project);
+    if (n < 0 || n >= (int)sizeof(lp->dbpath)) {
+        lp->dbpath[0] = '\0';
+        return false;
+    }
     unlink(lp->dbpath);
+    return true;
+}
+
+/* Optionally retain the production response for diagnostics assertions. */
+static inline cbm_store_t *rh_open_indexed_capture(RProj *lp, char **out_resp) {
+    if (out_resp) {
+        *out_resp = NULL;
+    }
+    lp->project = cbm_project_name_from_path(lp->tmpdir);
+    if (!rh_prepare_db(lp))
+        return NULL;
     lp->srv = cbm_mcp_server_new(NULL);
     if (!lp->srv)
         return NULL;
     char args[700];
     snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp->tmpdir);
     char *resp = cbm_mcp_handle_tool(lp->srv, "index_repository", args);
-    if (resp)
+    if (out_resp)
+        *out_resp = resp;
+    else
         free(resp);
     return cbm_store_open_path(lp->dbpath);
+}
+
+static inline cbm_store_t *rh_open_indexed(RProj *lp) {
+    return rh_open_indexed_capture(lp, NULL);
 }
 
 /* Write each fixture file into a fresh temp project, index it via the MCP
  * production flow, and open the resulting graph DB. Returns store (NULL on fail). */
 static inline cbm_store_t *rh_index_files(RProj *lp, const RFile *files, int nfiles) {
     memset(lp, 0, sizeof(*lp));
-    snprintf(lp->tmpdir, sizeof(lp->tmpdir), "/tmp/cbm_repro_XXXXXX");
+    snprintf(lp->tmpdir, sizeof(lp->tmpdir), "%s/cbm_repro_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(lp->tmpdir))
         return NULL;
     rh_to_fwd_slashes(lp->tmpdir);

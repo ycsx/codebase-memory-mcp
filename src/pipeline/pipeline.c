@@ -12,7 +12,7 @@
  */
 #include "foundation/constants.h"
 
-enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6, PL_WAL_BUF = 1040 };
+enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6 };
 #include "pipeline/pipeline.h"
 #include "pipeline/artifact.h"
 #include "pipeline/pipeline_internal.h"
@@ -34,6 +34,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6, P
 #include "foundation/compat_thread.h"
 #include "foundation/profile.h"
 #include "foundation/mem.h"
+#include "yyjson/yyjson.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -41,12 +42,8 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 6, P
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
-
-static inline void *intptr_to_ptr(intptr_t v) {
-    void *p;
-    memcpy(&p, &v, sizeof(p));
-    return p;
-}
+#include <unistd.h>
+#include <errno.h>
 
 static bool pipeline_is_markdown_ext(const char *ext) {
     if (!ext || ext[0] != '.') {
@@ -134,10 +131,6 @@ struct cbm_pipeline {
     /* Committed graph size at dump time (-1 = dump did not run). #334 gate axis. */
     int committed_nodes;
     int committed_edges;
-
-    /* ADR (project_summaries) captured before a full-reindex DB delete, so it
-     * can be restored after the rebuild. NULL when no ADR existed. Issue #516. */
-    char *saved_adr;
 };
 
 /* ── Global pkgmap (one active pipeline at a time) ─────────────── */
@@ -257,9 +250,6 @@ void cbm_pipeline_free(cbm_pipeline_t *p) {
     p->file_errors_count = 0;
     p->file_errors_cap = 0;
     free(p->branch_qn);
-    free(p->saved_adr); /* freed here too: error paths can exit before the
-                         * restore in dump_and_persist_hashes runs. Issue #516. */
-    p->saved_adr = NULL;
     cbm_git_context_free(&p->git_ctx);
     /* gbuf, store, registry freed during/after run */
     /* Defensively free userconfig in case run() was never called or panicked */
@@ -397,14 +387,17 @@ static int effective_worker_count(bool initial) {
 
 /* Resolve the DB path for this pipeline. Caller must free(). */
 static char *resolve_db_path(const cbm_pipeline_t *p) {
-    char *path = malloc(CBM_SZ_1K);
-    if (!path) {
-        return NULL;
-    }
     if (p->db_path) {
-        snprintf(path, 1024, "%s", p->db_path);
-    } else {
-        snprintf(path, 1024, "%s/%s.db", cbm_resolve_cache_dir(), p->project_name);
+        return strdup(p->db_path);
+    }
+    const char *dir = cbm_resolve_cache_dir();
+    if (!dir) {
+        dir = cbm_tmpdir();
+    }
+    size_t size = strlen(dir) + strlen(p->project_name) + sizeof("/.db");
+    char *path = malloc(size);
+    if (path) {
+        snprintf(path, size, "%s/%s.db", dir, p->project_name);
     }
     return path;
 }
@@ -413,165 +406,141 @@ static int check_cancel(const cbm_pipeline_t *p) {
     return atomic_load(&p->cancelled) ? CBM_NOT_FOUND : 0;
 }
 
-/* ── Hash table cleanup callback ─────────────────────────────────── */
-
-static void free_seen_dir_key(const char *key, void *val, void *ud) {
-    (void)val;
-    (void)ud;
-    free((void *)key);
-}
-
 /* ── Pass 1: Structure ──────────────────────────────────────────── */
 
-/* Create Project, Folder/Package, and File nodes in the graph buffer. */
-/* Walk directory chain upward, creating Folder nodes and CONTAINS_FOLDER edges. */
-static void create_folder_chain(cbm_pipeline_t *p, const char *dir, CBMHashTable *seen_dirs) {
-    char *walk = strdup(dir);
-    while (walk[0] != '\0' && !cbm_ht_get(seen_dirs, walk)) {
-        cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
-        char *folder_qn = cbm_pipeline_fqn_folder(p->project_name, walk);
-        const char *dir_base = strrchr(walk, '/');
-        dir_base = dir_base ? dir_base + SKIP_ONE : walk;
-        cbm_gbuf_upsert_node(p->gbuf, "Folder", dir_base, folder_qn, walk, 0, 0, "{}");
-
-        char *pdir = strdup(walk);
-        char *ps = strrchr(pdir, '/');
-        if (ps) {
-            *ps = '\0';
-        } else {
-            free(pdir);
-            pdir = strdup("");
-        }
-        const char *pqn;
-        char *pqn_heap = NULL;
-        if (pdir[0] == '\0') {
-            pqn = p->branch_qn ? p->branch_qn : p->project_name;
-        } else {
-            pqn_heap = cbm_pipeline_fqn_folder(p->project_name, pdir);
-            pqn = pqn_heap;
-        }
-        const cbm_gbuf_node_t *fn = cbm_gbuf_find_by_qn(p->gbuf, folder_qn);
-        const cbm_gbuf_node_t *pn = cbm_gbuf_find_by_qn(p->gbuf, pqn);
-        if (fn && pn) {
-            cbm_gbuf_insert_edge(p->gbuf, pn->id, fn->id, "CONTAINS_FOLDER", "{}");
-        }
-        free(folder_qn);
-        free(pqn_heap);
-        char *up = strrchr(walk, '/');
-        if (up) {
-            *up = '\0';
-        } else {
-            walk[0] = '\0';
-        }
-        free(pdir);
+/* Walk from the leaf to the root, connecting each child only after its
+ * parent exists. Cache successful paths so a second sibling can stop early.
+ * The graph buffer owns the folder pointers and their interned file paths. */
+static bool attach_file(cbm_gbuf_t *gb, const char *project, int64_t root, const char *rel,
+                        int64_t file_id, CBMHashTable *dirs) {
+    if (!strchr(rel, '/')) {
+        return cbm_gbuf_insert_edge(gb, root, file_id, "CONTAINS_FILE", "{}") > 0;
     }
-    free(walk);
+    char *dir = strdup(rel);
+    if (!dir) {
+        return false;
+    }
+    int64_t child = file_id;
+    const char *type = "CONTAINS_FILE";
+    bool ok = true;
+    for (;;) {
+        char *slash = strrchr(dir, '/');
+        if (!slash) {
+            ok = cbm_gbuf_insert_edge(gb, root, child, type, "{}") > 0;
+            break;
+        }
+        *slash = '\0';
+        const cbm_gbuf_node_t *folder = cbm_ht_get(dirs, dir);
+        bool seen = folder != NULL;
+        if (!seen) {
+            char *qn = cbm_pipeline_fqn_folder(project, dir);
+            if (!qn) {
+                ok = false;
+                break;
+            }
+            folder = cbm_gbuf_find_by_qn(gb, qn);
+            if (!folder) {
+                const char *base = strrchr(dir, '/');
+                int64_t id =
+                    cbm_gbuf_upsert_node(gb, "Folder", base ? base + 1 : dir, qn, dir, 0, 0, "{}");
+                folder = cbm_gbuf_find_by_id(gb, id);
+            }
+            free(qn);
+            if (!folder) {
+                ok = false;
+                break;
+            }
+            if (folder->file_path && strcmp(folder->file_path, dir) == 0) {
+                cbm_ht_set(dirs, folder->file_path, (void *)folder);
+            }
+        }
+        if (folder->id != child && cbm_gbuf_insert_edge(gb, folder->id, child, type, "{}") <= 0) {
+            ok = false;
+            break;
+        }
+        if (seen) {
+            break;
+        }
+        child = folder->id;
+        type = "CONTAINS_FOLDER";
+    }
+    free(dir);
+    return ok;
 }
 
-static int pass_structure(cbm_pipeline_t *p, const cbm_file_info_t *files, int file_count) {
+static bool add_file_node(cbm_gbuf_t *gb, const char *project, int64_t root, const char *rel,
+                          CBMHashTable *dirs) {
+    const char *slash = strrchr(rel, '/');
+    const char *basename = slash ? slash + 1 : rel;
+    const char *ext = strrchr(basename, '.');
+    char *qn = cbm_pipeline_fqn_compute(project, rel, "__file__");
+    if (!qn) {
+        return false;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *obj = yyjson_mut_obj(doc);
+    char *json = NULL;
+    if (obj && yyjson_mut_obj_add_str(doc, obj, "extension", ext ? ext : "")) {
+        yyjson_mut_doc_set_root(doc, obj);
+        json = yyjson_mut_write(doc, 0, NULL);
+    }
+    yyjson_mut_doc_free(doc);
+    int64_t id = json ? cbm_gbuf_upsert_node(gb, "File", basename, qn, rel, 0, 0, json) : 0;
+    free(json);
+    free(qn);
+    if (id <= 0) {
+        return false;
+    }
+    if (pipeline_is_markdown_ext(ext)) {
+        char *doc_qn = cbm_pipeline_fqn_compute(project, rel, "__document__");
+        int64_t doc_id = doc_qn ? cbm_gbuf_upsert_node(gb, "Document", basename, doc_qn, rel, 1, 0,
+                                                       "{\"format\":\"markdown\"}")
+                                : 0;
+        free(doc_qn);
+        if (doc_id <= 0 || cbm_gbuf_insert_edge(gb, id, doc_id, "HAS_DOCUMENT", "{}") <= 0) {
+            return false;
+        }
+    }
+    return attach_file(gb, project, root, rel, id, dirs);
+}
+
+int cbm_pipeline_pass_structure(const cbm_pipeline_t *p, cbm_gbuf_t *gb,
+                                const cbm_file_info_t *files, int file_count) {
     cbm_log_info("pass.start", "pass", "structure", "files", itoa_buf(file_count));
 
-    /* Project node */
-    cbm_gbuf_upsert_node(p->gbuf, "Project", p->project_name, p->project_name, NULL, 0, 0, "{}");
-    const char *branch_qn = p->branch_qn ? p->branch_qn : p->project_name;
-    const char *branch_name = p->git_ctx.branch ? p->git_ctx.branch : "working-tree";
-    char branch_props[CBM_SZ_2K];
-    const char *branch_props_json = "{}";
-    if (cbm_git_context_props_json(&p->git_ctx, branch_props, sizeof(branch_props)) > 0) {
-        branch_props_json = branch_props;
+    const cbm_gbuf_node_t *project = cbm_gbuf_find_by_qn(gb, p->project_name);
+    int64_t root = project ? project->id
+                           : cbm_gbuf_upsert_node(gb, "Project", p->project_name, p->project_name,
+                                                  NULL, 0, 0, "{}");
+    if (root <= 0) {
+        return CBM_NOT_FOUND;
     }
     if (p->branch_qn) {
-        int64_t branch_id = cbm_gbuf_upsert_node(p->gbuf, "Branch", branch_name, branch_qn, NULL, 0,
-                                                 0, branch_props_json);
-        const cbm_gbuf_node_t *project_node = cbm_gbuf_find_by_qn(p->gbuf, p->project_name);
-        if (project_node && branch_id > 0) {
-            cbm_gbuf_insert_edge(p->gbuf, project_node->id, branch_id, "HAS_BRANCH",
-                                 branch_props_json);
+        const char *branch_name = p->git_ctx.branch ? p->git_ctx.branch : "working-tree";
+        char props[CBM_SZ_2K];
+        const char *json =
+            cbm_git_context_props_json(&p->git_ctx, props, sizeof(props)) > 0 ? props : "{}";
+        int64_t id =
+            cbm_gbuf_upsert_node(gb, "Branch", branch_name, p->branch_qn, NULL, 0, 0, json);
+        if (id <= 0 || cbm_gbuf_insert_edge(gb, root, id, "HAS_BRANCH", json) <= 0) {
+            return CBM_NOT_FOUND;
         }
+        root = id;
     }
-
-    /* Collect unique directories and create Folder/Package nodes */
-    CBMHashTable *seen_dirs = cbm_ht_create(CBM_SZ_256);
-
+    CBMHashTable *dirs = cbm_ht_create(CBM_SZ_256);
+    if (!dirs) {
+        return CBM_NOT_FOUND;
+    }
     for (int i = 0; i < file_count; i++) {
         const char *rel = files[i].rel_path;
-        if (!rel) {
-            continue;
+        if (rel && !add_file_node(gb, p->project_name, root, rel, dirs)) {
+            cbm_ht_free(dirs);
+            return CBM_NOT_FOUND;
         }
-
-        /* Create File node */
-        char *file_qn = cbm_pipeline_fqn_compute(p->project_name, rel, "__file__");
-        /* Extract basename */
-        const char *slash = strrchr(rel, '/');
-        const char *basename = slash ? slash + SKIP_ONE : rel;
-
-        char props[CBM_SZ_256];
-        const char *ext = strrchr(basename, '.');
-        snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
-
-        const char *qualified_name = file_qn;
-        const char *file_path = rel;
-        cbm_gbuf_upsert_node(p->gbuf, "File", basename, qualified_name, file_path, 0, 0, props);
-
-        /* Markdown files are first-class documents. Keep the File node for
-         * backwards compatibility, and attach a stable Document container so
-         * headings can be traversed independently from source symbols. */
-        bool is_markdown = pipeline_is_markdown_ext(ext);
-        if (is_markdown) {
-            char *doc_qn = cbm_pipeline_fqn_compute(p->project_name, rel, "__document__");
-            if (doc_qn) {
-                int64_t doc_id = cbm_gbuf_upsert_node(p->gbuf, "Document", basename, doc_qn,
-                                                      file_path, 1, 0, "{\"format\":\"markdown\"}");
-                const cbm_gbuf_node_t *fnode = cbm_gbuf_find_by_qn(p->gbuf, file_qn);
-                if (fnode && doc_id > 0) {
-                    cbm_gbuf_insert_edge(p->gbuf, fnode->id, doc_id, "HAS_DOCUMENT", "{}");
-                }
-                free(doc_qn);
-            }
-        }
-
-        /* CONTAINS_FILE edge: parent dir -> file */
-        char *dir = strdup(rel);
-        char *last_slash = strrchr(dir, '/');
-        if (last_slash) {
-            {
-                *last_slash = '\0';
-            }
-        } else {
-            free(dir);
-            dir = strdup("");
-        }
-
-        const char *parent_qn;
-        char *parent_qn_heap = NULL;
-        if (dir[0] == '\0') {
-            parent_qn = branch_qn;
-        } else {
-            parent_qn_heap = cbm_pipeline_fqn_folder(p->project_name, dir);
-            parent_qn = parent_qn_heap;
-        }
-
-        /* Walk up directory chain, creating Folder nodes */
-        create_folder_chain(p, dir, seen_dirs);
-
-        /* Now create the CONTAINS_FILE edge */
-        const cbm_gbuf_node_t *fnode = cbm_gbuf_find_by_qn(p->gbuf, file_qn);
-        const cbm_gbuf_node_t *pnode = cbm_gbuf_find_by_qn(p->gbuf, parent_qn);
-        if (fnode && pnode) {
-            cbm_gbuf_insert_edge(p->gbuf, pnode->id, fnode->id, "CONTAINS_FILE", "{}");
-        }
-
-        free(file_qn);
-        free(dir);
-        free(parent_qn_heap);
     }
-
-    /* Free seen_dirs keys */
-    cbm_ht_foreach(seen_dirs, free_seen_dir_key, NULL);
-    cbm_ht_free(seen_dirs);
-
-    cbm_log_info("pass.done", "pass", "structure", "nodes", itoa_buf(cbm_gbuf_node_count(p->gbuf)),
-                 "edges", itoa_buf(cbm_gbuf_edge_count(p->gbuf)));
+    cbm_ht_free(dirs);
+    cbm_log_info("pass.done", "pass", "structure", "nodes", itoa_buf(cbm_gbuf_node_count(gb)),
+                 "edges", itoa_buf(cbm_gbuf_edge_count(gb)));
     return 0;
 }
 
@@ -1093,6 +1062,11 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         free(def_modules);
     }
     cbm_gbuf_set_next_id(p->gbuf, atomic_load(&shared_ids));
+    /* Workers have merged their graphs. Resolve signature dependencies on
+     * the main thread while the Python extraction results are still live. */
+    if (rc == 0) {
+        cbm_pipeline_pass_fastapi_depends(ctx, files, file_count, cache);
+    }
     cbm_pipeline_extract_infra_routes(p->gbuf, files, cache, file_count);
     cbm_pipeline_process_infra_bindings(p->gbuf, files, cache, file_count);
     for (int i = 0; i < file_count; i++) {
@@ -1110,65 +1084,108 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     return check_cancel(p) ? CBM_NOT_FOUND : 0;
 }
 
-/* Try incremental pipeline or delete old DB for reindex.
- * Returns >= 0 if incremental was used (the return code), or -1 to proceed with full. */
-static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count) {
+/* Decide which route to use without deleting a live index. A failure to
+ * inspect the existing database must not turn into a destructive rebuild. */
+static int try_incremental(cbm_pipeline_t *p, cbm_file_info_t *files, int file_count) {
     char *db_path = resolve_db_path(p);
     if (!db_path) {
-        return CBM_NOT_FOUND;
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     cbm_file_stat_t db_st;
     if (cbm_stat_utf8(db_path, &db_st) != 0) {
+        int err = errno;
         free(db_path);
-        return CBM_NOT_FOUND;
+        return err == ENOENT ? CBM_NOT_FOUND : CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     cbm_store_t *check_store = cbm_store_open_path(db_path);
-    if (check_store && cbm_store_check_integrity(check_store)) {
+    if (!check_store) {
+        cbm_log_error("pipeline.err", "phase", "open_existing", "path", db_path);
+        free(db_path);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    int result = CBM_NOT_FOUND;
+    if (cbm_store_check_integrity(check_store)) {
         cbm_file_hash_t *hashes = NULL;
         int hash_count = 0;
-        cbm_store_get_file_hashes(check_store, p->project_name, &hashes, &hash_count);
+        int rc = cbm_store_get_file_hashes(check_store, p->project_name, &hashes, &hash_count);
         cbm_store_free_file_hashes(hashes, hash_count);
         cbm_store_close(check_store);
-        if (hash_count > 0 && file_count <= hash_count + (hash_count / PAIR_LEN)) {
+        if (rc != CBM_STORE_OK) {
+            result = CBM_PIPELINE_ABORT_PRESERVE_DB;
+        } else if (hash_count > 0 && file_count <= (int64_t)hash_count + (hash_count / PAIR_LEN)) {
             cbm_log_info("pipeline.route", "path", "incremental", "stored_hashes",
                          itoa_buf(hash_count));
-            int rc = cbm_pipeline_run_incremental(p, db_path, files, file_count);
-            free(db_path);
-            return rc;
-        }
-        if (hash_count > 0) {
+            result = cbm_pipeline_run_incremental(p, db_path, files, file_count);
+        } else if (hash_count > 0) {
             cbm_log_info("pipeline.route", "path", "mode_change_reindex", "stored_hashes",
                          itoa_buf(hash_count), "discovered", itoa_buf(file_count));
         }
-    } else if (check_store) {
+    } else {
         cbm_store_close(check_store);
     }
-    cbm_log_info("pipeline.route", "path", "reindex", "action", "deleting old db");
-    /* Capture any ADR before deleting the DB so the full-reindex rebuild can
-     * restore it (project_summaries is otherwise lost). Issue #516. */
-    {
-        cbm_store_t *adr_store = cbm_store_open_path(db_path);
-        if (adr_store) {
-            cbm_adr_t existing;
-            if (cbm_store_adr_get(adr_store, p->project_name, &existing) == CBM_STORE_OK) {
-                if (existing.content) {
-                    free(p->saved_adr);
-                    p->saved_adr = strdup(existing.content);
-                }
-                cbm_store_adr_free(&existing);
-            }
-            cbm_store_close(adr_store);
-        }
-    }
-    cbm_unlink(db_path);
-    char wal[PL_WAL_BUF];
-    char shm[PL_WAL_BUF];
-    snprintf(wal, sizeof(wal), "%s-wal", db_path);
-    snprintf(shm, sizeof(shm), "%s-shm", db_path);
-    cbm_unlink(wal);
-    cbm_unlink(shm);
     free(db_path);
-    return CBM_NOT_FOUND;
+    return result;
+}
+
+char *cbm_pipeline_create_stage(const char *db_path) {
+    const char suffix[] = ".index-XXXXXX";
+    size_t size = strlen(db_path) + sizeof(suffix);
+    char *stage = malloc(size + sizeof("-journal"));
+    if (!stage) {
+        return NULL;
+    }
+    snprintf(stage, size, "%s%s", db_path, suffix);
+    int fd = cbm_mkstemp(stage);
+    if (fd < 0) {
+        free(stage);
+        return NULL;
+    }
+    close(fd);
+    return stage;
+}
+
+/* Build the replacement beside the live DB. Only remove files belonging
+ * to our private staging path. Readers may still be using the live WAL. */
+void cbm_pipeline_discard_stage(char *path) {
+    if (!path) {
+        return;
+    }
+    size_t len = strlen(path);
+    cbm_unlink(path);
+    const char *suffixes[] = {"-wal", "-shm", "-journal", NULL};
+    for (int i = 0; suffixes[i]; i++) {
+        memcpy(path + len, suffixes[i], strlen(suffixes[i]) + 1);
+        cbm_unlink(path);
+    }
+    free(path);
+}
+
+int cbm_pipeline_publish_stage(const char *db_path, cbm_store_t *staged, const char *project) {
+    cbm_store_t *live = cbm_store_open_path(db_path);
+    if (!live) {
+        return CBM_STORE_ERR;
+    }
+    int rc = cbm_store_publish_index(live, staged, project);
+    cbm_store_close(live);
+    return rc;
+}
+
+/* The direct SQLite writer bypasses FTS triggers. Normal and incremental
+ * builds both need the contentless index rebuilt before publication. */
+int cbm_pipeline_backfill_fts(cbm_store_t *store) {
+    if (cbm_store_exec(store, "INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all');") !=
+        CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    if (cbm_store_exec(store,
+                       "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path) "
+                       "SELECT id, cbm_camel_split(name), qualified_name, label, file_path "
+                       "FROM nodes;") == CBM_STORE_OK) {
+        return CBM_STORE_OK;
+    }
+    return cbm_store_exec(store,
+                          "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path) "
+                          "SELECT id, name, qualified_name, label, file_path FROM nodes;");
 }
 
 static const char *pipeline_mode_name(cbm_index_mode_t mode) {
@@ -1188,39 +1205,45 @@ static const char *pipeline_mode_name(cbm_index_mode_t mode) {
 static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *files, int file_count,
                                    struct timespec *t) {
     cbm_clock_gettime(CLOCK_MONOTONIC, t);
-    char db_path[CBM_SZ_1K];
-    if (p->db_path) {
-        snprintf(db_path, sizeof(db_path), "%s", p->db_path);
-    } else {
-        const char *cdir = cbm_resolve_cache_dir();
-        if (!cdir) {
-            cdir = cbm_tmpdir();
-        }
-        snprintf(db_path, sizeof(db_path), "%s/%s.db", cdir, p->project_name);
+    char *db_path = resolve_db_path(p);
+    if (!db_path) {
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
-    char db_dir[CBM_SZ_1K];
-    snprintf(db_dir, sizeof(db_dir), "%s", db_path);
-    char *last_slash = strrchr(db_dir, '/');
-    if (last_slash) {
+    char *last_slash = strrchr(db_path, '/');
+    if (last_slash && last_slash != db_path) {
         *last_slash = '\0';
-        cbm_mkdir_p(db_dir, CBM_DIR_PERMS);
+        cbm_mkdir_p(db_path, CBM_DIR_PERMS);
+        *last_slash = '/';
     }
+    /* A new project can stream straight to disk. For every rebuild with
+     * a previous generation, defer replacement until metadata and FTS are
+     * complete. A failed parse or dump then leaves the old DB usable. */
+    cbm_file_stat_t previous;
+    bool replacing = cbm_stat_utf8(db_path, &previous) == 0;
+    char *stage = replacing ? cbm_pipeline_create_stage(db_path) : NULL;
+    if ((replacing && !stage) || (!replacing && errno != ENOENT)) {
+        free(db_path);
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    const char *target = replacing ? stage : db_path;
     /* Capture committed counts BEFORE the dump. cbm_gbuf_dump_to_sqlite calls
      * release_gbuf_indexes(), which frees node_by_qn (graph_buffer.c), after
      * which cbm_gbuf_node_count() returns 0. Reading these post-dump left
      * committed_nodes at 0, so the #334 plausibility gate never fired. */
     p->committed_nodes = cbm_gbuf_node_count(p->gbuf);
     p->committed_edges = cbm_gbuf_edge_count(p->gbuf);
-    int rc = cbm_gbuf_dump_to_sqlite(p->gbuf, db_path);
+    int rc = cbm_gbuf_dump_to_sqlite(p->gbuf, target);
     if (rc != 0) {
         cbm_log_error("pipeline.err", "phase", "dump");
+        cbm_pipeline_discard_stage(stage);
+        free(db_path);
         return rc;
     }
     cbm_log_info("pass.timing", "pass", "dump", "elapsed_ms", itoa_buf((int)elapsed_ms(*t)));
     /* Persist-tail spans (phase "persist"): attribute the ~60s that lands here
      * AFTER cbm_gbuf_dump_to_sqlite returns. Active only under CBM_PROFILE. */
     CBM_PROF_START(t_reopen);
-    cbm_store_t *hash_store = cbm_store_open_path(db_path);
+    cbm_store_t *hash_store = cbm_store_open_path(target);
     CBM_PROF_END("persist", "1_reopen", t_reopen);
     if (hash_store) {
         bool hash_records_complete = true;
@@ -1229,16 +1252,6 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
             hash_records_complete = false;
         }
         CBM_PROF_END("persist", "2_delete_file_hashes", t_delhash);
-
-        /* Restore the ADR captured before the dump. Surface a failed restore
-         * rather than silently dropping the ADR (the original #516 symptom). */
-        CBM_PROF_START(t_adr);
-        if (p->saved_adr) {
-            if (cbm_store_adr_store(hash_store, p->project_name, p->saved_adr) != CBM_STORE_OK) {
-                cbm_log_error("pipeline.err", "phase", "adr_restore", "project", p->project_name);
-            }
-        }
-        CBM_PROF_END("persist", "3_adr_restore", t_adr);
 
         /* Batch the per-file hash upserts into ONE transaction. The per-file
          * cbm_store_upsert_file_hash path autocommits, i.e. file_count fsyncs
@@ -1351,6 +1364,7 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
         if (cbm_store_coverage_replace_ex(hash_store, p->project_name, cov, cn, &coverage_meta) !=
             CBM_STORE_OK) {
             cbm_log_error("pipeline.err", "phase", "persist_coverage", "project", p->project_name);
+            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
         free(cov);
         if (have_project_info) {
@@ -1362,28 +1376,29 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
                          itoa_buf(p->ignored_total));
         }
 
-        /* FTS5 backfill: populate nodes_fts with camelCase-split names.
-         * Contentless FTS5 requires the special 'delete-all' command instead of
-         * DELETE FROM to wipe prior rows (there's no underlying content table).
-         * Falls back to plain names if cbm_camel_split is unavailable (which
-         * shouldn't happen because we always register it, but we stay defensive). */
         CBM_PROF_START(t_fts);
-        cbm_store_exec(hash_store, "INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all');");
-        if (cbm_store_exec(hash_store,
-                           "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path) "
-                           "SELECT id, cbm_camel_split(name), qualified_name, label, file_path "
-                           "FROM nodes;") != CBM_STORE_OK) {
-            cbm_store_exec(hash_store,
-                           "INSERT INTO nodes_fts(rowid, name, qualified_name, label, file_path) "
-                           "SELECT id, name, qualified_name, label, file_path FROM nodes;");
+        if (cbm_pipeline_backfill_fts(hash_store) != CBM_STORE_OK) {
+            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
         CBM_PROF_END("persist", "5_fts_backfill", t_fts);
-
+        if (check_cancel(p) || !have_project_info) {
+            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        if (rc == 0 && replacing &&
+            cbm_pipeline_publish_stage(db_path, hash_store, p->project_name) != CBM_STORE_OK) {
+            cbm_log_error("pipeline.err", "phase", "publish_failed", "project", p->project_name);
+            rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
         cbm_store_close(hash_store);
         cbm_log_info("pass.timing", "pass", "persist_hashes", "files", itoa_buf(file_count));
+    } else {
+        rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
-    free(p->saved_adr);
-    p->saved_adr = NULL;
+    cbm_pipeline_discard_stage(stage);
+    if (rc != 0) {
+        free(db_path);
+        return rc;
+    }
 
     /* Export persistent artifact if enabled */
     if (p->persistence) {
@@ -1394,11 +1409,12 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_info_t *fil
             const char *err = cbm_artifact_export_last_error();
             cbm_log_error("pipeline.err", "phase", "artifact_export", "err", err ? err : "unknown");
             /* A failed persistence export intentionally fails the run; this used to be ignored. */
-            return arc;
+            rc = arc;
         }
     }
 
-    return 0;
+    free(db_path);
+    return rc;
 }
 
 /* Run githistory pass. */
@@ -1482,6 +1498,8 @@ static int run_post_extraction(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         CBM_PROF_START(t_dump);
         rc = dump_and_persist_hashes(p, files, file_count, &t);
         CBM_PROF_END("pipeline", "4_dump_and_persist", t_dump);
+    } else {
+        rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     return rc;
 }
@@ -1494,10 +1512,10 @@ static int run_extraction_phase(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     struct timespec t;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     CBM_PROF_START(t_struct);
-    pass_structure(p, files, file_count);
+    int structure_rc = cbm_pipeline_pass_structure(p, p->gbuf, files, file_count);
     CBM_PROF_END_N("pipeline", "pass_structure", t_struct, file_count);
     cbm_log_info("pass.timing", "pass", "structure", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
-    if (check_cancel(p)) {
+    if (structure_rc != 0 || check_cancel(p)) {
         return CBM_NOT_FOUND;
     }
 
@@ -1568,8 +1586,8 @@ int cbm_pipeline_run(cbm_pipeline_t *p) {
         goto cleanup;
     }
 
-    /* Check for existing DB → try incremental or delete for reindex */
-    rc = try_incremental_or_delete_db(p, files, file_count);
+    /* Check for an existing index before choosing the extraction route. */
+    rc = try_incremental(p, files, file_count);
     if (rc == CBM_PIPELINE_ABORT_PRESERVE_DB || rc >= 0) {
         cbm_discover_free(files, file_count);
         return rc;

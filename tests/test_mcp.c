@@ -2783,6 +2783,49 @@ TEST(tool_cross_project_trace_and_impact_resolve_target_graph) {
     free(impact_inner);
     free(impact);
 
+    /* The dependency is on the File node. A query on a symbol in that file
+     * must find it, and all direct hits must precede indirect ones in budget. */
+    const char *names[] = {"entry", "caller", "upstream"};
+    int64_t previous = 0;
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t node = {.project = source_project,
+                           .label = "Function",
+                           .name = names[i],
+                           .qualified_name = names[i],
+                           .file_path = i ? "src/local.js" : "src/main.js"};
+        int64_t id = cbm_store_upsert_node(source_store, &node);
+        ASSERT_GT(id, 0);
+        if (i) {
+            cbm_edge_t edge = {
+                .project = source_project, .source_id = id, .target_id = previous, .type = "CALLS"};
+            ASSERT_GT(cbm_store_insert_edge(source_store, &edge), 0);
+        }
+        previous = id;
+    }
+    for (int limit = 1; limit <= 3; limit++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"query\":\"entry\",\"project\":\"cross-source\",\"limit\":%d}", limit);
+        impact = cbm_mcp_handle_tool(srv, "explain_impact", args);
+        impact_inner = extract_text_content(impact);
+        ASSERT_NOT_NULL(impact_inner);
+        yyjson_doc *doc = yyjson_read(impact_inner, strlen(impact_inner), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *summary = yyjson_obj_get(root, "summary");
+        ASSERT_EQ(yyjson_arr_size(yyjson_obj_get(root, "impacts")), limit);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "affected_nodes")), limit);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "direct_count")), limit == 1 ? 1 : 2);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "indirect_count")), limit == 3 ? 1 : 0);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(summary, "affected_files")), limit == 1 ? 1 : 2);
+        ASSERT_EQ(yyjson_get_bool(yyjson_obj_get(root, "truncated")), limit < 3);
+        ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(summary, "cross_service")));
+        ASSERT_EQ(yyjson_arr_size(yyjson_obj_get(root, "cross_project_impacts")), limit > 1);
+        yyjson_doc_free(doc);
+        free(impact_inner);
+        free(impact);
+    }
+
     cbm_mcp_server_free(srv);
     cleanup_project_db(cache, target_project);
     cbm_rmdir(cache);
@@ -3204,6 +3247,96 @@ TEST(tool_explain_impact_file_aggregates_symbols) {
     PASS();
 }
 
+static int count_impact_statements(unsigned event, void *ctx, void *stmt, void *sql) {
+    if (event == SQLITE_TRACE_STMT) {
+        ++*(int *)ctx;
+    }
+    return 0;
+}
+
+TEST(tool_explain_impact_file_query_work_is_linear) {
+    enum { SYMBOLS = 48 };
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "many");
+    cbm_store_upsert_project(st, "many", "/tmp/many");
+    for (int i = 0; i < SYMBOLS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "symbol%d", i);
+        cbm_node_t node = {.project = "many",
+                           .label = "Function",
+                           .name = name,
+                           .qualified_name = name,
+                           .file_path = "many.c"};
+        ASSERT_GT(cbm_store_upsert_node(st, &node), 0);
+    }
+    int statements = 0;
+    sqlite3 *db = cbm_store_get_db(st);
+    ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, count_impact_statements, &statements),
+              SQLITE_OK);
+    char *resp =
+        cbm_mcp_handle_tool(srv, "explain_impact", "{\"query\":\"many.c\",\"project\":\"many\"}");
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+    char *text = extract_text_content(resp);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "\"affected_nodes\":0"));
+    free(text);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    /* Allow several statements per symbol, but never a scan of all sibling
+     * symbols for every single root. Independent of CPU and disk speed. */
+    ASSERT_GT(statements, 0);
+    ASSERT_LT(statements, 4 * SYMBOLS);
+    PASS();
+}
+
+TEST(tool_explain_impact_limit_applies_after_root_exclusion) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "multi");
+    cbm_store_upsert_project(st, "multi", "/tmp/multi");
+    const char *names[] = {"rootA", "rootB", "caller", "upstream"};
+    int64_t ids[4];
+    for (int i = 0; i < 4; i++) {
+        cbm_node_t n = {.project = "multi",
+                        .label = "Function",
+                        .name = names[i],
+                        .qualified_name = names[i],
+                        .file_path = i < 2 ? "target.c" : "other.c"};
+        ids[i] = cbm_store_upsert_node(st, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    const int pairs[][2] = {{1, 0}, {2, 0}, {3, 2}};
+    for (int i = 0; i < 3; i++) {
+        cbm_edge_t e = {.project = "multi",
+                        .source_id = ids[pairs[i][0]],
+                        .target_id = ids[pairs[i][1]],
+                        .type = "CALLS",
+                        .properties_json = "{\"confidence\":0.65}"};
+        ASSERT_GT(cbm_store_insert_edge(st, &e), 0);
+    }
+    for (int limit = 1; limit <= 2; limit++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"multi\",\"query\":\"target.c\",\"target\":\"file:target.c\","
+                 "\"depth\":2,\"limit\":%d}",
+                 limit);
+        char *resp = cbm_mcp_handle_tool(srv, "explain_impact", args);
+        char *text = extract_text_content(resp);
+        ASSERT_NOT_NULL(text);
+        ASSERT_NOT_NULL(strstr(text, limit == 1 ? "\"truncated\":true" : "\"truncated\":false"));
+        ASSERT_NOT_NULL(strstr(text, "\"direct_count\":1"));
+        ASSERT_NOT_NULL(strstr(text, "\"affected_files\":1"));
+        ASSERT_NOT_NULL(strstr(text, "\"confidence\":0.65"));
+        ASSERT_NOT_NULL(strstr(text, "\"name\":\"caller\""));
+        ASSERT_NOT_NULL(strstr(text, limit == 1 ? "\"indirect_count\":0" : "\"indirect_count\":1"));
+        free(text);
+        free(resp);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_explain_impact_filters_docs_and_merges_module_file_candidates) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     cbm_store_t *st = cbm_mcp_server_store(srv);
@@ -3360,6 +3493,74 @@ TEST(trace_evidence_strategy_class_vocabulary_is_closed) {
     ASSERT_STR_EQ(cbm_mcp_edge_strategy_class("some_future_resolver"), "heuristic");
     ASSERT_NULL(cbm_mcp_edge_strategy_class(NULL));
     ASSERT_NULL(cbm_mcp_edge_strategy_class(""));
+    PASS();
+}
+
+TEST(tool_trace_path_uses_discovery_edge_for_args_and_evidence) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "trace");
+    cbm_store_upsert_project(st, "trace", "/tmp/trace");
+    /* Insert the child edge first, so an unordered incident-edge scan
+     * would assign the child's evidence to its parent. */
+    const char *names[] = {"middle", "leaf", "start"};
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t node = {.project = "trace",
+                           .label = "Function",
+                           .name = names[i],
+                           .qualified_name = names[i],
+                           .file_path = "src/app.c"};
+        ids[i] = cbm_store_upsert_node(st, &node);
+        ASSERT_GT(ids[i], 0);
+    }
+    cbm_edge_t edge = {
+        .project = "trace",
+        .source_id = ids[0],
+        .target_id = ids[1],
+        .type = "CALLS",
+        .properties_json =
+            "{\"args\":[\"child\"],\"strategy\":\"lsp_trait_dispatch\",\"confidence\":0.8}"};
+    ASSERT_GT(cbm_store_insert_edge(st, &edge), 0);
+    edge.source_id = ids[2];
+    edge.target_id = ids[0];
+    edge.properties_json =
+        "{\"args\":[\"x]y\",\"a[0]\"],\"strategy\":\"lsp_trait_dispatch\",\"confidence\":1}";
+    ASSERT_GT(cbm_store_insert_edge(st, &edge), 0);
+    char *resp = cbm_mcp_server_handle(
+        srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/"
+        "call\",\"params\":{\"name\":\"trace_path\","
+        "\"arguments\":{\"project\":\"trace\",\"function_name\":\"start\",\"mode\":\"data_flow\","
+        "\"direction\":\"outbound\",\"depth\":2,\"include_evidence\":true,\"format\":\"json\"}}}");
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *rows = yyjson_obj_get(yyjson_doc_get_root(doc), "callees");
+    ASSERT_EQ(yyjson_arr_size(rows), 2);
+    yyjson_val *mid = yyjson_arr_get(rows, 0);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(mid, "name")), "middle");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get(yyjson_obj_get(mid, "args"), 0)), "x]y");
+    ASSERT_EQ(yyjson_get_num(yyjson_obj_get(mid, "confidence")), 1);
+    yyjson_val *leaf = yyjson_arr_get(rows, 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get(yyjson_obj_get(leaf, "args"), 0)), "child");
+    yyjson_doc_free(doc);
+    free(inner);
+    free(resp);
+
+    resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/"
+             "call\",\"params\":{\"name\":\"trace_path\","
+             "\"arguments\":{\"project\":\"trace\",\"function_name\":\"start\",\"direction\":"
+             "\"outbound\","
+             "\"edge_types\":[\"CROSS_PACKAGE_IMPORTS\"],\"format\":\"json\"}}}");
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"callees\":[]"));
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
     PASS();
 }
 
@@ -4272,6 +4473,24 @@ TEST(tool_search_code_no_project) {
                 strstr(resp, "required"));
     free(resp);
 
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(search_code_tab_separated_words) {
+    char tmp[512];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "search_code",
+        "{\"pattern\":\"HandleRequest\\t\\terror\",\"project\":\"test-project\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "HandleRequest") != NULL);
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    free(resp);
+
+    cleanup_snippet_dir(tmp);
     cbm_mcp_server_free(srv);
     PASS();
 }
@@ -5301,6 +5520,25 @@ TEST(detect_changes_scopes_symbols_to_changed_lines) {
     ASSERT_NULL(strstr(text, "\"name\":\"bar\""));
     ASSERT_NULL(strstr(text, "\"name\":\"mod\""));
 
+    free(text);
+    free(response);
+
+    /* Another definition has the same short name in a different scope.
+     * Only the symbol selected by the diff should appear in the review. */
+    cbm_node_t other = foo;
+    other.qualified_name = "detect-scope.mod.Other.foo";
+    other.start_line = 8;
+    other.end_line = 10;
+    ASSERT_GT(cbm_store_upsert_node(st, &other), 0);
+    response = cbm_mcp_handle_tool(
+        srv, "review_change",
+        "{\"project\":\"detect-scope\",\"base_branch\":\"main\",\"include_docs\":false}");
+    ASSERT_NOT_NULL(response);
+    text = extract_text_content(response);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "\"changed_symbols\":1"));
+    ASSERT_NOT_NULL(strstr(text, "detect-scope.mod.foo"));
+    ASSERT_NULL(strstr(text, "detect-scope.mod.Other.foo"));
     free(text);
     free(response);
 
@@ -8650,11 +8888,14 @@ SUITE(mcp) {
     RUN_TEST(tool_build_context_ranking_is_stable_and_explained);
     RUN_TEST(tool_build_context_file_uri_target_preserves_file_identity);
     RUN_TEST(tool_explain_impact_file_aggregates_symbols);
+    RUN_TEST(tool_explain_impact_file_query_work_is_linear);
+    RUN_TEST(tool_explain_impact_limit_applies_after_root_exclusion);
     RUN_TEST(tool_explain_impact_filters_docs_and_merges_module_file_candidates);
     RUN_TEST(tool_trace_call_path_ambiguous);
     RUN_TEST(tool_trace_call_path_prefers_definition);
     RUN_TEST(trace_evidence_strategy_class_vocabulary_is_closed);
     RUN_TEST(tool_trace_path_evidence_is_opt_in_and_class_mapped);
+    RUN_TEST(tool_trace_path_uses_discovery_edge_for_args_and_evidence);
     RUN_TEST(tool_trace_call_path_depth_clamped);
     RUN_TEST(tool_trace_call_path_distinct_defs_not_over_unioned);
     RUN_TEST(tool_trace_call_path_dts_stub_unions_with_impl);
@@ -8677,6 +8918,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_code_missing_pattern);
     RUN_TEST(tool_search_code_no_project);
     RUN_TEST(search_code_multi_word);
+    RUN_TEST(search_code_tab_separated_words);
     RUN_TEST(search_code_scoped_path_with_spaces_issue687);
 #ifdef _WIN32
     RUN_TEST(search_code_scoped_path_with_cjk_root_issue903);

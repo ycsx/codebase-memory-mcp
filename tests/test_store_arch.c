@@ -1113,6 +1113,36 @@ TEST(louvain_basic) {
     PASS();
 }
 
+TEST(leiden_sparse_ids_parallel_edges_and_invalid_endpoints) {
+    /* All four IDs share their low bits. Reversed pairs add weight, while
+     * self-loops and endpoints outside the node list must not contribute. */
+    int64_t nodes[] = {INT64_C(8589934593), 1, INT64_C(4294967297), INT64_C(12884901889)};
+    cbm_louvain_edge_t edges[] = {{nodes[0], nodes[1]}, {nodes[1], nodes[0]}, {nodes[1], nodes[2]},
+                                  {nodes[2], nodes[3]}, {nodes[3], nodes[2]}, {nodes[0], nodes[0]},
+                                  {nodes[3], -77},      {42, nodes[2]}};
+    cbm_louvain_result_t *result = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_leiden(nodes, 4, edges, 8, 1.0, &result, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    for (int i = 0; i < count; i++) {
+        ASSERT_EQ(result[i].node_id, nodes[i]);
+    }
+    ASSERT_EQ(result[0].community, result[1].community);
+    ASSERT_EQ(result[2].community, result[3].community);
+    ASSERT_TRUE(result[0].community != result[2].community);
+    free(result);
+    ASSERT_EQ(cbm_leiden(nodes, 4, edges + 5, 3, 1.0, &result, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    for (int i = 0; i < count; i++) {
+        ASSERT_EQ(result[i].community, i);
+    }
+    free(result);
+    ASSERT_EQ(cbm_leiden(nodes, 4, NULL, 1, 1.0, &result, &count), CBM_STORE_ERR);
+    ASSERT_NULL(result);
+    ASSERT_EQ(count, 0);
+    PASS();
+}
+
 TEST(louvain_empty) {
     cbm_louvain_result_t *result = NULL;
     int count = 0;
@@ -1618,6 +1648,7 @@ SUITE(store_arch) {
     /* Louvain */
     RUN_TEST(louvain_basic);
     RUN_TEST(louvain_empty);
+    RUN_TEST(leiden_sparse_ids_parallel_edges_and_invalid_endpoints);
     RUN_TEST(louvain_single_node);
     RUN_TEST(louvain_converges);
     RUN_TEST(leiden_multilevel_collapses_noise);

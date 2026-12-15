@@ -62,6 +62,7 @@ enum {
 #include "context/document_refs.h"
 #include "foundation/sha256.h"
 #include "foundation/str_util.h"
+#include "foundation/hash_table.h"
 #include "foundation/workspace.h"
 #include "foundation/dump_verify.h"
 #include "foundation/compat_regex.h"
@@ -81,6 +82,7 @@ enum {
 #include <yyjson/yyjson.h>
 #include <ctype.h>
 #include <stdint.h> // int64_t
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2353,33 +2355,31 @@ static bool validate_edge_type(const char *s) {
     return true;
 }
 
-/* Enrich search result with 1-hop connected node names. */
-/* Add BFS results to a yyjson array (deduped by name). */
-static void enrich_add_bfs(yyjson_mut_doc *doc, yyjson_mut_val *arr, cbm_traverse_result_t *tr) {
-    for (int j = 0; j < tr->visited_count; j++) {
-        if (tr->visited[j].node.name) {
-            yyjson_mut_arr_add_strcpy(doc, arr, tr->visited[j].node.name);
-        }
-    }
-}
-
-/* Enrich search result with 1-hop connected node names (inbound + outbound). */
+/* Preserve a separate budget per direction. Only names are emitted, so
+ * local enrichment needs neither the root lookup nor any edge payloads. */
 static void enrich_connected(yyjson_mut_doc *doc, yyjson_mut_val *item, cbm_store_t *store,
-                             int64_t node_id, const char *relationship) {
-    const char *et[] = {relationship ? relationship : "CALLS"};
+                             const cbm_node_t *node, const char *relationship) {
+    const char *type = relationship ? relationship : "CALLS";
+    cbm_bfs_options_t opts = {.edge_types = &type,
+                              .edge_type_count = 1,
+                              .max_depth = 1,
+                              .max_results = MCP_DEFAULT_LIMIT};
     yyjson_mut_val *conn = yyjson_mut_arr(doc);
-
-    /* BFS doesn't support "both" — run inbound + outbound separately. */
-    cbm_traverse_result_t tr_in = {0};
-    cbm_store_bfs(store, node_id, "inbound", et, SKIP_ONE, SKIP_ONE, MCP_DEFAULT_LIMIT, &tr_in);
-    enrich_add_bfs(doc, conn, &tr_in);
-    cbm_store_traverse_free(&tr_in);
-
-    cbm_traverse_result_t tr_out = {0};
-    cbm_store_bfs(store, node_id, "outbound", et, SKIP_ONE, SKIP_ONE, MCP_DEFAULT_LIMIT, &tr_out);
-    enrich_add_bfs(doc, conn, &tr_out);
-    cbm_store_traverse_free(&tr_out);
-
+    const char *directions[] = {"inbound", "outbound"};
+    for (int i = 0; i < 2; i++) {
+        opts.direction = directions[i];
+        cbm_traverse_result_t tr = {0};
+        if (cbm_store_traverse(store, node, 1, &opts, &tr) != CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < tr.visited_count; j++) {
+            const char *name = tr.visited[j].node.name;
+            if (name) {
+                yyjson_mut_arr_add_strcpy(doc, conn, name);
+            }
+        }
+        cbm_store_traverse_free(&tr);
+    }
     if (yyjson_mut_arr_size(conn) > 0) {
         yyjson_mut_obj_add_val(doc, item, "connected_names", conn);
     }
@@ -2696,7 +2696,7 @@ static void emit_search_results(yyjson_mut_doc *doc, yyjson_mut_val *root,
         yyjson_mut_obj_add_int(doc, item, "in_degree", sr->in_degree);
         yyjson_mut_obj_add_int(doc, item, "out_degree", sr->out_degree);
         if (include_connected && sr->node.id > 0) {
-            enrich_connected(doc, item, store, sr->node.id, relationship);
+            enrich_connected(doc, item, store, &sr->node, relationship);
         }
         yyjson_doc *pdoc = enrich_node_properties(doc, item, sr->node.properties_json);
         if (pdoc && pdocs) {
@@ -4965,26 +4965,6 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     return NULL;
 }
 
-/* Package dependency edges are persisted in the source database with a
- * target_id that belongs to a different project's SQLite file.  They must be
- * resolved through their project/file metadata (see federated_collect_evidence)
- * instead of being passed to the local numeric-ID BFS. */
-static bool edge_type_uses_foreign_node_ids(const char *type) {
-    return type && (strcmp(type, "CROSS_PACKAGE_IMPORTS") == 0 ||
-                    strcmp(type, "CROSS_PROJECT_DEPENDS") == 0);
-}
-
-static int filter_local_edge_types(const char *const *types, int type_count, const char **out_types,
-                                   int out_capacity) {
-    int count = 0;
-    for (int i = 0; i < type_count && count < out_capacity; i++) {
-        if (!edge_type_uses_foreign_node_ids(types[i])) {
-            out_types[count++] = types[i];
-        }
-    }
-    return count;
-}
-
 static bool edge_type_requested(const char *const *types, int type_count, const char *wanted) {
     if (!wanted) {
         return false;
@@ -5008,50 +4988,6 @@ static bool is_test_file(const char *path) {
 }
 
 /* Convert BFS traversal results into a yyjson_mut array. */
-/* Find the CALLS-edge "args" JSON (the serialized arg expressions) on the edge
- * that leads to the given hop node, so data_flow mode can surface argument
- * expressions (#514). Returns the borrowed substring "[...]" inside the edge's
- * properties_json, with its length, or NULL when no args are recorded. */
-static const char *bfs_edge_args_for_hop(cbm_traverse_result_t *tr, int64_t hop_node_id,
-                                         size_t *out_len) {
-    for (int e = 0; e < tr->edge_count; e++) {
-        /* The hop node is the edge endpoint reached from the root side: for an
-         * outbound trace it is the target, for inbound it is the source. Match
-         * on either so both directions surface their args. */
-        if (tr->edges[e].target_id != hop_node_id && tr->edges[e].source_id != hop_node_id) {
-            continue;
-        }
-        const char *pj = tr->edges[e].properties_json;
-        if (!pj) {
-            continue;
-        }
-        const char *args = strstr(pj, "\"args\"");
-        if (!args) {
-            continue;
-        }
-        const char *open = strchr(args, '[');
-        if (!open) {
-            continue;
-        }
-        int depth = 0;
-        const char *p = open;
-        for (; *p; p++) {
-            if (*p == '[') {
-                depth++;
-            } else if (*p == ']') {
-                depth--;
-                if (depth == 0) {
-                    p++;
-                    break;
-                }
-            }
-        }
-        *out_len = (size_t)(p - open);
-        return open;
-    }
-    return NULL;
-}
-
 const char *cbm_mcp_edge_strategy_class(const char *strategy) {
     if (!strategy || !strategy[0]) {
         return NULL;
@@ -5068,34 +5004,32 @@ const char *cbm_mcp_edge_strategy_class(const char *strategy) {
     return "heuristic";
 }
 
-/* Read resolution evidence from the edge leading to a hop. The class is a
- * stable public value; raw resolver strategy names remain internal. */
-static bool bfs_edge_evidence_for_hop(cbm_traverse_result_t *tr, int64_t hop_node_id,
-                                      const char **class_out, double *confidence_out) {
-    for (int e = 0; e < tr->edge_count; e++) {
-        if (tr->edges[e].target_id != hop_node_id && tr->edges[e].source_id != hop_node_id) {
-            continue;
-        }
-        const char *props = tr->edges[e].properties_json;
-        yyjson_doc *doc = props ? yyjson_read(props, strlen(props), 0) : NULL;
-        yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
-        yyjson_val *strategy = root ? yyjson_obj_get(root, "strategy") : NULL;
-        const char *raw = yyjson_is_str(strategy) ? yyjson_get_str(strategy) : NULL;
-        const char *strategy_class = cbm_mcp_edge_strategy_class(raw);
-        if (!strategy_class) {
-            yyjson_doc_free(doc);
-            continue;
-        }
-        *class_out = strategy_class;
-        *confidence_out = -1.0;
-        yyjson_val *confidence = yyjson_obj_get(root, "confidence");
-        if (yyjson_is_num(confidence)) {
-            *confidence_out = yyjson_get_real(confidence);
-        }
-        yyjson_doc_free(doc);
-        return true;
+/* Both encodings use the discovery edge, even if the node has other
+ * incident edges. Parse once and let yyjson handle quoted brackets, escapes
+ * and nested arrays in argument expressions. */
+typedef struct {
+    yyjson_doc *doc;
+    yyjson_val *args;
+    const char *strategy;
+    double confidence;
+} trace_evidence_t;
+
+static trace_evidence_t trace_evidence(const cbm_traverse_result_t *tr, int i) {
+    trace_evidence_t ev = {.confidence = -1.0};
+    if (i >= tr->edge_count || !tr->edges[i].properties_json) {
+        return ev;
     }
-    return false;
+    const char *props = tr->edges[i].properties_json;
+    ev.doc = yyjson_read(props, strlen(props), 0);
+    yyjson_val *obj = yyjson_doc_get_root(ev.doc);
+    yyjson_val *args = yyjson_obj_get(obj, "args");
+    ev.args = yyjson_is_arr(args) ? args : NULL;
+    ev.strategy = cbm_mcp_edge_strategy_class(yyjson_get_str(yyjson_obj_get(obj, "strategy")));
+    yyjson_val *confidence = yyjson_obj_get(obj, "confidence");
+    if (ev.strategy && yyjson_is_num(confidence)) {
+        ev.confidence = yyjson_get_num(confidence);
+    }
+    return ev;
 }
 
 /* Cross-project edges deliberately carry the target project's identity and
@@ -5143,19 +5077,6 @@ static void federated_evidence_array_free(cbm_federated_evidence_t *items, int c
 static const char *federated_prop_string(yyjson_val *root, const char *key) {
     yyjson_val *value = root && yyjson_is_obj(root) ? yyjson_obj_get(root, key) : NULL;
     return yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
-}
-
-static bool federated_edge_type_for_direction(const char *type, const char *direction) {
-    if (!type || !direction) {
-        return false;
-    }
-    if (strcmp(direction, "outbound") == 0) {
-        return strcmp(type, "CROSS_PACKAGE_IMPORTS") == 0;
-    }
-    if (strcmp(direction, "inbound") == 0) {
-        return strcmp(type, "CROSS_PROJECT_DEPENDS") == 0;
-    }
-    return false;
 }
 
 static cbm_store_t *federated_open_store(const char *project, const char *source_project,
@@ -5253,26 +5174,19 @@ static bool federated_evidence_duplicate(const cbm_federated_evidence_t *items, 
     return false;
 }
 
-static void federated_collect_source_edges(cbm_store_t *source_store, const char *source_project,
-                                           const cbm_node_t *source_node, int64_t source_id,
-                                           const char *direction, int max_items,
-                                           const cbm_mcp_authz_t *authz,
-                                           cbm_federated_evidence_t *items, int *count) {
-    if (*count >= max_items) {
-        return;
-    }
+static int federated_collect_source_edges(cbm_store_t *source_store, const char *source_project,
+                                          const cbm_node_t *source_node, const char *type,
+                                          int max_items, const cbm_mcp_authz_t *authz,
+                                          cbm_federated_evidence_t *items, int *count) {
     cbm_edge_t *edges = NULL;
     int edge_count = 0;
-    if (cbm_store_find_edges_by_source(source_store, source_id, &edges, &edge_count) !=
-        CBM_STORE_OK) {
+    if (cbm_store_find_edges_by_source_file_type(source_store, source_node->id, type, &edges,
+                                                 &edge_count) != CBM_STORE_OK) {
         cbm_store_free_edges(edges, edge_count);
-        return;
+        return CBM_STORE_ERR;
     }
     for (int e = 0; e < edge_count && *count < max_items; e++) {
         cbm_edge_t *edge = &edges[e];
-        if (!federated_edge_type_for_direction(edge->type, direction)) {
-            continue;
-        }
         yyjson_doc *props_doc =
             edge->properties_json
                 ? yyjson_read(edge->properties_json, strlen(edge->properties_json), 0)
@@ -5325,46 +5239,48 @@ static void federated_collect_source_edges(cbm_store_t *source_store, const char
         yyjson_doc_free(props_doc);
     }
     cbm_store_free_edges(edges, edge_count);
+    return CBM_STORE_OK;
 }
 
 static int federated_collect_evidence(cbm_store_t *source_store, const char *source_project,
                                       const cbm_node_t *roots, int root_count,
                                       const char *direction, int max_items,
                                       const cbm_mcp_authz_t *authz,
-                                      cbm_federated_evidence_t **out_items) {
+                                      cbm_federated_evidence_t **out_items, bool *truncated) {
     *out_items = NULL;
-    if (!source_store || !source_project || !roots || root_count <= 0 || max_items <= 0) {
+    *truncated = false;
+    if (!source_store || !source_project || !roots || root_count <= 0 || max_items < 0) {
         return 0;
     }
 
-    cbm_federated_evidence_t *items = calloc((size_t)max_items, sizeof(*items));
-    if (!items) {
-        return 0;
+    /* Probe one extra distinct, authorized dependency even if the local
+     * results already filled the budget. An exact fit is not truncation. */
+    const char *type =
+        strcmp(direction, "inbound") == 0 ? "CROSS_PROJECT_DEPENDS" : "CROSS_PACKAGE_IMPORTS";
+    CBMHashTable *files = root_count > 1 ? cbm_ht_create(0) : NULL;
+    cbm_federated_evidence_t *items = calloc((size_t)max_items + 1, sizeof(*items));
+    if (!items || (root_count > 1 && !files)) {
+        cbm_ht_free(files);
+        free(items);
+        return -1;
     }
     int count = 0;
-    for (int r = 0; r < root_count && count < max_items; r++) {
-        federated_collect_source_edges(source_store, source_project, &roots[r], roots[r].id,
-                                       direction, max_items, authz, items, &count);
-
-        /* Package edges are normally attached to a File node. When a caller
-         * starts trace_path from a function inside that file, also inspect the
-         * file node so the cross-project relationship is not lost. */
-        if (count >= max_items || !roots[r].file_path || !roots[r].file_path[0]) {
+    for (int r = 0; r < root_count && count <= max_items; r++) {
+        const char *path = roots[r].file_path;
+        if (files && path && path[0] && cbm_ht_set(files, path, files)) {
             continue;
         }
-        cbm_node_t *file_nodes = NULL;
-        int file_count = 0;
-        if (cbm_store_find_nodes_by_file(source_store, source_project, roots[r].file_path,
-                                         &file_nodes, &file_count) == CBM_STORE_OK) {
-            for (int f = 0; f < file_count && count < max_items; f++) {
-                if (file_nodes[f].id != roots[r].id) {
-                    federated_collect_source_edges(source_store, source_project, &roots[r],
-                                                   file_nodes[f].id, direction, max_items, authz,
-                                                   items, &count);
-                }
-            }
+        if (federated_collect_source_edges(source_store, source_project, &roots[r], type,
+                                           max_items + 1, authz, items, &count) != CBM_STORE_OK) {
+            cbm_ht_free(files);
+            federated_evidence_array_free(items, count);
+            return -1;
         }
-        cbm_store_free_nodes(file_nodes, file_count);
+    }
+    cbm_ht_free(files);
+    if (count > max_items) {
+        *truncated = true;
+        federated_evidence_free(&items[--count]);
     }
     if (count == 0) {
         free(items);
@@ -5446,29 +5362,18 @@ static yyjson_mut_val *bfs_to_json_array(yyjson_mut_doc *doc, cbm_traverse_resul
         if (test) {
             yyjson_mut_obj_add_bool(doc, item, "is_test", true);
         }
-        /* data_flow mode promises argument expressions at each call site; surface
-         * the CALLS edge's serialized args array as a raw JSON value (#514). */
-        if (data_flow) {
-            size_t alen = 0;
-            const char *args = bfs_edge_args_for_hop(tr, tr->visited[i].node.id, &alen);
-            if (args && alen > 0) {
-                yyjson_mut_val *av = yyjson_mut_rawn(doc, args, alen);
-                if (av) {
-                    yyjson_mut_obj_add_val(doc, item, "args", av);
-                }
+        trace_evidence_t ev = trace_evidence(tr, i);
+        if (data_flow && ev.args) {
+            yyjson_mut_obj_add_val(doc, item, "args", yyjson_val_mut_copy(doc, ev.args));
+        }
+        if (include_evidence && ev.strategy) {
+            yyjson_mut_obj_add_strcpy(doc, item, "strategy", ev.strategy);
+            if (ev.confidence >= 0.0) {
+                yyjson_mut_obj_add_real(doc, item, "confidence", ev.confidence);
             }
         }
-        if (include_evidence) {
-            const char *strategy_class = NULL;
-            double confidence = -1.0;
-            if (bfs_edge_evidence_for_hop(tr, tr->visited[i].node.id, &strategy_class,
-                                          &confidence)) {
-                yyjson_mut_obj_add_strcpy(doc, item, "strategy", strategy_class);
-                if (confidence >= 0.0) {
-                    yyjson_mut_obj_add_real(doc, item, "confidence", confidence);
-                }
-            }
-        }
+        yyjson_doc_free(ev.doc);
+
         yyjson_mut_arr_add_val(arr, item);
     }
     return arr;
@@ -5518,34 +5423,22 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
         if (include_tests) {
             cbm_toon_cell_bool(sb, test, false);
         }
+        trace_evidence_t ev = trace_evidence(tr, i);
         if (data_flow) {
-            size_t alen = 0;
-            const char *ea = bfs_edge_args_for_hop(tr, tr->visited[i].node.id, &alen);
-            if (ea && alen > 0 && alen < CBM_SZ_1K) {
-                char abuf[CBM_SZ_1K];
-                memcpy(abuf, ea, alen);
-                abuf[alen] = '\0';
-                cbm_toon_cell_str(sb, abuf, false);
-            } else {
-                cbm_toon_cell_str(sb, "", false);
-            }
+            char *args = ev.args ? yyjson_val_write(ev.args, 0, NULL) : NULL;
+            cbm_toon_cell_str(sb, args ? args : "", false);
+            free(args);
         }
         if (include_evidence) {
-            const char *strategy_class = NULL;
-            double confidence = -1.0;
-            if (bfs_edge_evidence_for_hop(tr, tr->visited[i].node.id, &strategy_class,
-                                          &confidence)) {
-                cbm_toon_cell_str(sb, strategy_class, false);
-                if (confidence >= 0.0) {
-                    cbm_toon_cell_real(sb, confidence, false);
-                } else {
-                    cbm_toon_cell_str(sb, "", false);
-                }
+            cbm_toon_cell_str(sb, ev.strategy ? ev.strategy : "", false);
+            if (ev.confidence >= 0.0) {
+                cbm_toon_cell_real(sb, ev.confidence, false);
             } else {
-                cbm_toon_cell_str(sb, "", false);
                 cbm_toon_cell_str(sb, "", false);
             }
         }
+        yyjson_doc_free(ev.doc);
+
         cbm_toon_row_end(sb);
     }
 }
@@ -5606,7 +5499,7 @@ static bool node_is_real_callable_def(const cbm_node_t *n) {
  *      implementations, not a definition plus its body-less stub(s).
  * Rule 2 completes rule 1: without it, two same-named functions whose bodies
  * differ in length score differently, dodge the tie, and get their caller sets
- * unioned by bfs_union_same_name (#546) into one confidently-conflated answer.
+ * combined into a single misleading trace (#546).
  * Body-less .d.ts stubs still union with their implementation (#650). */
 static int pick_resolved_node(const cbm_node_t *nodes, int count, bool *ambiguous) {
     *ambiguous = false;
@@ -5639,74 +5532,6 @@ static int pick_resolved_node(const cbm_node_t *nodes, int count, bool *ambiguou
         *ambiguous = true;
     }
     return best;
-}
-
-/* BFS from EVERY node sharing the resolved name and merge the results, so the
- * caller/callee set is complete even when one logical symbol is represented by
- * more than one graph node — e.g. a real .ts implementation plus an ambient
- * .d.ts stub, whose inbound CALLS edges are otherwise split across the two
- * nodes and silently truncated by tracing only one (#546). visited hops are
- * deduped by node id; edges are concatenated. Ownership of all heap fields
- * transfers into *out, freed by cbm_store_traverse_free. */
-static void bfs_union_same_name(cbm_store_t *store, const cbm_node_t *nodes, int node_count,
-                                const char *direction, const char **edge_types, int edge_type_count,
-                                int depth, cbm_traverse_result_t *out) {
-    memset(out, 0, sizeof(*out));
-    int vcap = 0, ecap = 0;
-    bool allocation_failed = false;
-    for (int k = 0; k < node_count; k++) {
-        cbm_traverse_result_t tr = {0};
-        cbm_store_bfs(store, nodes[k].id, direction, edge_types, edge_type_count, depth,
-                      MCP_BFS_LIMIT, &tr);
-        for (int i = 0; i < tr.visited_count; i++) {
-            bool dup = false;
-            for (int j = 0; j < out->visited_count; j++) {
-                if (out->visited[j].node.id == tr.visited[i].node.id) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) {
-                continue;
-            }
-            if (out->visited_count >= vcap) {
-                int new_cap = vcap ? vcap * 2 : 8;
-                cbm_node_hop_t *grown =
-                    realloc(out->visited, (size_t)new_cap * sizeof(cbm_node_hop_t));
-                if (!grown) {
-                    allocation_failed = true;
-                    break;
-                }
-                out->visited = grown;
-                vcap = new_cap;
-            }
-            out->visited[out->visited_count++] = tr.visited[i];
-            memset(&tr.visited[i], 0, sizeof(tr.visited[i])); /* ownership moved */
-        }
-        if (allocation_failed) {
-            cbm_store_traverse_free(&tr);
-            break;
-        }
-        for (int i = 0; i < tr.edge_count; i++) {
-            if (out->edge_count >= ecap) {
-                int new_cap = ecap ? ecap * 2 : 8;
-                cbm_edge_info_t *grown =
-                    realloc(out->edges, (size_t)new_cap * sizeof(cbm_edge_info_t));
-                if (!grown) {
-                    allocation_failed = true;
-                    break;
-                }
-                out->edges = grown;
-                ecap = new_cap;
-            }
-            out->edges[out->edge_count++] = tr.edges[i];
-            memset(&tr.edges[i], 0, sizeof(tr.edges[i])); /* ownership moved */
-        }
-        cbm_store_traverse_free(&tr); /* frees only the un-moved (root + dup) fields */
-        if (allocation_failed) {
-            break;
-        }
-    }
 }
 
 /* Clamp a client-supplied traversal depth to the MCP ceiling (cbm_mcp_max_depth),
@@ -5782,6 +5607,8 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     cbm_store_find_nodes_by_name(store, project, func_name, &nodes, &node_count);
 
     if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
         cbm_node_t qn_node = {0};
         if (cbm_store_find_node_by_qn(store, project, func_name, &qn_node) == CBM_STORE_OK) {
             nodes = malloc(sizeof(cbm_node_t));
@@ -5792,6 +5619,12 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
                 free_node_contents(&qn_node);
             }
         }
+    }
+
+    /* Partial qualified names use the same fallback as snippets. Keep the
+     * indexed exact lookups first and disambiguate all matches below. */
+    if (node_count == 0 && (strchr(func_name, '.') || strstr(func_name, "::"))) {
+        cbm_store_find_nodes_by_qn_suffix(store, project, func_name, &nodes, &node_count);
     }
 
     if (node_count == 0) {
@@ -5815,7 +5648,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
      * ambiguity (rather than silently tracing nodes[0]) on a genuine tie — e.g.
      * a C main() vs a same-named shell-script main(). */
     bool trace_ambiguous = false;
-    int sel = pick_resolved_node(nodes, node_count, &trace_ambiguous);
+    pick_resolved_node(nodes, node_count, &trace_ambiguous);
     if (trace_ambiguous) {
         char *result = snippet_suggestions(func_name, nodes, node_count);
         free(func_name);
@@ -5838,9 +5671,6 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     int edge_type_count = 0;
     yyjson_doc *et_doc_keep = resolve_trace_edge_types(args, mode, edge_types, &edge_type_count);
     bool explicit_edge_types = et_doc_keep != NULL;
-    const char *local_edge_types[MCP_COL_16];
-    int local_edge_type_count =
-        filter_local_edge_types(edge_types, edge_type_count, local_edge_types, MCP_COL_16);
 
     /* Run BFS for each requested direction.
      * IMPORTANT: emitters borrow node-string pointers — traversal results
@@ -5853,15 +5683,24 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
 
     bool data_flow = mode && strcmp(mode, "data_flow") == 0;
 
-    (void)sel; /* union across all same-name nodes — see bfs_union_same_name (#546) */
-
+    /* A definition and its ambient declaration can split the callers (#546).
+     * Traverse them together so the minimum hop and its evidence agree. An
+     * explicit, foreign-only filter must never turn into a local wildcard. */
+    cbm_bfs_options_t opts = {
+        .direction = "outbound",
+        .edge_types = edge_types,
+        .edge_type_count = edge_type_count,
+        .max_depth = depth,
+        .max_results = MCP_BFS_LIMIT,
+        .edges = data_flow || include_evidence ? CBM_BFS_TREE : CBM_BFS_NODES,
+    };
+    int rc = CBM_STORE_OK;
     if (do_outbound) {
-        bfs_union_same_name(store, nodes, node_count, "outbound", local_edge_types,
-                            local_edge_type_count, depth, &tr_out);
+        rc = cbm_store_traverse(store, nodes, node_count, &opts, &tr_out);
     }
-    if (do_inbound) {
-        bfs_union_same_name(store, nodes, node_count, "inbound", local_edge_types,
-                            local_edge_type_count, depth, &tr_in);
+    if (rc == CBM_STORE_OK && do_inbound) {
+        opts.direction = "inbound";
+        rc = cbm_store_traverse(store, nodes, node_count, &opts, &tr_in);
     }
 
     /* Cross-package edges are stored with a foreign target id.  Resolve them
@@ -5869,25 +5708,40 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
      * target node instead of an unusable integer from another SQLite DB. */
     cbm_federated_evidence_t *cross_out = NULL;
     cbm_federated_evidence_t *cross_in = NULL;
+    bool cross_out_truncated = false;
+    bool cross_in_truncated = false;
     int cross_out_count =
-        do_outbound && (!explicit_edge_types ||
-                        edge_type_requested(edge_types, edge_type_count, "CROSS_PACKAGE_IMPORTS"))
+        rc == CBM_STORE_OK && do_outbound &&
+                (!explicit_edge_types ||
+                 edge_type_requested(edge_types, edge_type_count, "CROSS_PACKAGE_IMPORTS"))
             ? federated_collect_evidence(store, project, nodes, node_count, "outbound",
-                                         MCP_BFS_LIMIT, &srv->authz, &cross_out)
+                                         MCP_BFS_LIMIT, &srv->authz, &cross_out,
+                                         &cross_out_truncated)
             : 0;
     int cross_in_count =
-        do_inbound && (!explicit_edge_types ||
-                       edge_type_requested(edge_types, edge_type_count, "CROSS_PROJECT_DEPENDS"))
+        rc == CBM_STORE_OK && do_inbound &&
+                (!explicit_edge_types ||
+                 edge_type_requested(edge_types, edge_type_count, "CROSS_PROJECT_DEPENDS"))
             ? federated_collect_evidence(store, project, nodes, node_count, "inbound",
-                                         MCP_BFS_LIMIT, &srv->authz, &cross_in)
+                                         MCP_BFS_LIMIT, &srv->authz, &cross_in, &cross_in_truncated)
             : 0;
 
+    if (cross_out_count < 0 || cross_in_count < 0) {
+        rc = CBM_STORE_ERR;
+    }
+    bool truncated =
+        tr_out.truncated || tr_in.truncated || cross_out_truncated || cross_in_truncated;
     char *json = NULL;
-    if (!trace_legacy_json) {
+    if (rc != CBM_STORE_OK) {
+        json = heap_strdup("trace_path traversal failed");
+    } else if (!trace_legacy_json) {
         cbm_sb_t sb;
         cbm_sb_init(&sb);
         cbm_toon_scalar_str(&sb, "function", func_name);
         cbm_toon_scalar_str(&sb, "direction", direction);
+        if (truncated) {
+            cbm_toon_scalar_bool(&sb, "truncated", true);
+        }
         if (mode) {
             cbm_toon_scalar_str(&sb, "mode", mode);
         }
@@ -5913,6 +5767,9 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
 
         yyjson_mut_obj_add_str(doc, root, "function", func_name);
         yyjson_mut_obj_add_str(doc, root, "direction", direction);
+        if (truncated) {
+            yyjson_mut_obj_add_bool(doc, root, "truncated", true);
+        }
         if (mode) {
             yyjson_mut_obj_add_str(doc, root, "mode", mode);
         }
@@ -5959,7 +5816,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         yyjson_doc_free(et_doc_keep);
     }
 
-    char *result = cbm_mcp_text_result(json, false);
+    char *result = cbm_mcp_text_result(json ? json : "out of memory", rc != CBM_STORE_OK || !json);
     free(json);
     return result;
 }
@@ -6189,120 +6046,6 @@ static char *impact_candidates_result(const char *query, impact_candidate_t *ite
     return result;
 }
 
-static bool impact_is_root_id(const cbm_node_t *roots, int root_count, int64_t id) {
-    for (int i = 0; i < root_count; i++) {
-        if (roots[i].id == id) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static int impact_visited_index(const cbm_traverse_result_t *out, int64_t id) {
-    for (int i = 0; i < out->visited_count; i++) {
-        if (out->visited[i].node.id == id) {
-            return i;
-        }
-    }
-    return CBM_NOT_FOUND;
-}
-
-static bool impact_edge_exists(const cbm_traverse_result_t *out, const cbm_edge_info_t *edge) {
-    for (int i = 0; i < out->edge_count; i++) {
-        const cbm_edge_info_t *existing = &out->edges[i];
-        if (existing->source_id == edge->source_id && existing->target_id == edge->target_id &&
-            strcmp(existing->type ? existing->type : "", edge->type ? edge->type : "") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void impact_bfs_union(cbm_store_t *store, const cbm_node_t *roots, int root_count, int depth,
-                             int max_results, cbm_traverse_result_t *out, bool *truncated) {
-    memset(out, 0, sizeof(*out));
-    int visited_capacity = 0;
-    int edge_capacity = 0;
-    int edge_limit = max_results * IMPACT_EDGE_FACTOR;
-    *truncated = false;
-    bool allocation_failed = false;
-    for (int root_index = 0; root_index < root_count; root_index++) {
-        cbm_traverse_result_t current = {0};
-        cbm_store_bfs(store, roots[root_index].id, "inbound", IMPACT_EDGE_TYPES,
-                      (int)(sizeof(IMPACT_EDGE_TYPES) / sizeof(IMPACT_EDGE_TYPES[0])), depth,
-                      max_results, &current);
-        for (int i = 0; i < current.visited_count; i++) {
-            cbm_node_hop_t *hop = &current.visited[i];
-            if (impact_is_root_id(roots, root_count, hop->node.id)) {
-                continue;
-            }
-            int existing = impact_visited_index(out, hop->node.id);
-            if (existing >= 0) {
-                if (hop->hop < out->visited[existing].hop) {
-                    out->visited[existing].hop = hop->hop;
-                }
-                continue;
-            }
-            if (out->visited_count >= max_results) {
-                *truncated = true;
-                continue;
-            }
-            if (out->visited_count >= visited_capacity) {
-                int new_capacity = visited_capacity ? visited_capacity * 2 : 16;
-                if (new_capacity > max_results) {
-                    new_capacity = max_results;
-                }
-                cbm_node_hop_t *grown =
-                    realloc(out->visited, (size_t)new_capacity * sizeof(cbm_node_hop_t));
-                if (!grown) {
-                    allocation_failed = true;
-                    *truncated = true;
-                    break;
-                }
-                out->visited = grown;
-                visited_capacity = new_capacity;
-            }
-            out->visited[out->visited_count++] = *hop;
-            memset(hop, 0, sizeof(*hop));
-        }
-        if (allocation_failed) {
-            cbm_store_traverse_free(&current);
-            break;
-        }
-        for (int i = 0; i < current.edge_count; i++) {
-            cbm_edge_info_t *edge = &current.edges[i];
-            if (impact_edge_exists(out, edge)) {
-                continue;
-            }
-            if (out->edge_count >= edge_limit) {
-                *truncated = true;
-                continue;
-            }
-            if (out->edge_count >= edge_capacity) {
-                int new_capacity = edge_capacity ? edge_capacity * 2 : 32;
-                if (new_capacity > edge_limit) {
-                    new_capacity = edge_limit;
-                }
-                cbm_edge_info_t *grown =
-                    realloc(out->edges, (size_t)new_capacity * sizeof(cbm_edge_info_t));
-                if (!grown) {
-                    allocation_failed = true;
-                    *truncated = true;
-                    break;
-                }
-                out->edges = grown;
-                edge_capacity = new_capacity;
-            }
-            out->edges[out->edge_count++] = *edge;
-            memset(edge, 0, sizeof(*edge));
-        }
-        cbm_store_traverse_free(&current);
-        if (allocation_failed) {
-            break;
-        }
-    }
-}
-
 static bool impact_node_is_entry(const cbm_node_t *node) {
     if (node->label &&
         (strcmp(node->label, "Route") == 0 || strcmp(node->label, "Endpoint") == 0)) {
@@ -6319,25 +6062,6 @@ static bool impact_node_is_entry(const cbm_node_t *node) {
         yyjson_doc_free(doc);
     }
     return is_entry;
-}
-
-static const cbm_edge_info_t *impact_evidence_edge(const cbm_traverse_result_t *tr,
-                                                   const cbm_node_t *roots, int root_count,
-                                                   const cbm_node_hop_t *hop) {
-    for (int i = 0; i < tr->edge_count; i++) {
-        const cbm_edge_info_t *edge = &tr->edges[i];
-        if (edge->source_id != hop->node.id) {
-            continue;
-        }
-        if (hop->hop == 1 && impact_is_root_id(roots, root_count, edge->target_id)) {
-            return edge;
-        }
-        int target_index = impact_visited_index(tr, edge->target_id);
-        if (target_index >= 0 && tr->visited[target_index].hop == hop->hop - 1) {
-            return edge;
-        }
-    }
-    return NULL;
 }
 
 static const char *impact_risk_code(cbm_risk_level_t risk) {
@@ -6586,30 +6310,117 @@ static bool add_related_documentation(cbm_store_t *store, const char *project,
     return ok;
 }
 
+typedef struct {
+    const char *project;
+    const char *path;
+} impact_file_t;
+
+static int impact_file_cmp(const void *a, const void *b) {
+    const impact_file_t *left = a;
+    const impact_file_t *right = b;
+    int by_project = strcmp(left->project, right->project);
+    return by_project ? by_project : strcmp(left->path, right->path);
+}
+
+/* A path is only unique within its project. Sort borrowed pairs so repeated
+ * cross-project evidence and several symbols in one file count once. */
+static int impact_count_files(const cbm_traverse_result_t *tr,
+                              const cbm_federated_evidence_t *cross, int cross_count) {
+    size_t capacity = (size_t)tr->visited_count + (size_t)cross_count;
+    if (capacity == 0) {
+        return 0;
+    }
+    impact_file_t *files = malloc(capacity * sizeof(*files));
+    if (!files) {
+        return -1;
+    }
+    int n = 0;
+    for (int i = 0; i < tr->visited_count; i++) {
+        const cbm_node_t *node = &tr->visited[i].node;
+        if (node->file_path && node->file_path[0]) {
+            files[n++] = (impact_file_t){node->project ? node->project : "", node->file_path};
+        }
+    }
+    for (int i = 0; i < cross_count; i++) {
+        const cbm_federated_evidence_t *item = &cross[i];
+        const char *path = item->target.file_path;
+        if (!path || !path[0]) {
+            path = item->target_file;
+        }
+        if (path && path[0]) {
+            files[n++] = (impact_file_t){item->target_project ? item->target_project : "", path};
+        }
+    }
+    qsort(files, (size_t)n, sizeof(*files), impact_file_cmp);
+    int distinct = 0;
+    for (int i = 0; i < n; i++) {
+        if (!i || impact_file_cmp(&files[i - 1], &files[i]) != 0) {
+            distinct++;
+        }
+    }
+    free(files);
+    return distinct;
+}
+
 static char *impact_analysis_result(cbm_store_t *store, const char *query, const char *target_key,
                                     const char *target_type, const cbm_node_t *roots,
                                     int root_count, int depth, int limit, bool include_docs,
                                     int document_limit, const cbm_mcp_authz_t *authz) {
     cbm_traverse_result_t traversal = {0};
-    bool truncated = false;
-    impact_bfs_union(store, roots, root_count, depth, limit, &traversal, &truncated);
+    cbm_bfs_options_t opts = {
+        .direction = "inbound",
+        .edge_types = IMPACT_EDGE_TYPES,
+        .edge_type_count = (int)(sizeof(IMPACT_EDGE_TYPES) / sizeof(IMPACT_EDGE_TYPES[0])),
+        .max_depth = depth,
+        .max_results = limit,
+        .exclude_roots = true,
+        .edges = CBM_BFS_INDUCED,
+        .max_edges = limit * IMPACT_EDGE_FACTOR,
+    };
+    if (cbm_store_traverse(store, roots, root_count, &opts, &traversal) != CBM_STORE_OK) {
+        return cbm_mcp_text_result("explain_impact traversal failed", true);
+    }
+    bool truncated = traversal.truncated;
 
     /* For an inbound impact query, CROSS_PROJECT_DEPENDS is materialized in
      * the dependency project's database with the local node as source and the
      * importer as a foreign target. Resolve that target against its own DB so
      * cross-project consumers count as real impact evidence. */
+    /* Share the budget across both graphs. Local direct hits win ties, then
+     * federated direct hits, then the remaining local hops in BFS order. */
+    int local_direct = 0;
+    while (local_direct < traversal.visited_count && traversal.visited[local_direct].hop == 1) {
+        local_direct++;
+    }
     cbm_federated_evidence_t *cross_impacts = NULL;
-    int cross_impact_count =
-        federated_collect_evidence(store, roots[0].project ? roots[0].project : "", roots,
-                                   root_count, "inbound", limit, authz, &cross_impacts);
+    bool cross_truncated = false;
+    int cross_impact_count = federated_collect_evidence(
+        store, roots[0].project ? roots[0].project : "", roots, root_count, "inbound",
+        limit - local_direct, authz, &cross_impacts, &cross_truncated);
+    if (cross_impact_count < 0) {
+        cbm_store_traverse_free(&traversal);
+        return cbm_mcp_text_result("explain_impact dependency lookup failed", true);
+    }
+    /* Slice the borrowed view only. The owning traversal must free all rows. */
+    cbm_traverse_result_t visible = traversal;
+    if (visible.visited_count > limit - cross_impact_count) {
+        visible.visited_count = limit - cross_impact_count;
+        truncated = true;
+    }
+    truncated |= cross_truncated;
 
     int direct_count = 0;
     int indirect_count = 0;
     int test_count = 0;
     int entry_count = 0;
-    int affected_files = 0;
-    bool cross_service = false;
-    for (int i = 0; i < traversal.visited_count; i++) {
+    int affected_files = impact_count_files(&visible, cross_impacts, cross_impact_count);
+    if (affected_files < 0) {
+        cbm_store_traverse_free(&traversal);
+        federated_evidence_array_free(cross_impacts, cross_impact_count);
+        return cbm_mcp_text_result("out of memory", true);
+    }
+    bool cross_service = cross_truncated;
+    for (int i = 0; i < visible.visited_count; i++) {
         const cbm_node_hop_t *hop = &traversal.visited[i];
         if (hop->hop == 1) {
             direct_count++;
@@ -6626,19 +6437,6 @@ static char *impact_analysis_result(cbm_store_t *store, const char *query, const
             strcmp(hop->node.project, roots[0].project) != 0) {
             cross_service = true;
         }
-        if (hop->node.file_path && hop->node.file_path[0]) {
-            bool seen = false;
-            for (int j = 0; j < i; j++) {
-                if (traversal.visited[j].node.file_path &&
-                    strcmp(traversal.visited[j].node.file_path, hop->node.file_path) == 0) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                affected_files++;
-            }
-        }
     }
 
     for (int i = 0; i < cross_impact_count; i++) {
@@ -6651,26 +6449,10 @@ static char *impact_analysis_result(cbm_store_t *store, const char *query, const
         if (item->target_resolved && is_test_file(item->target.file_path)) {
             test_count++;
         }
-        const char *file = item->target.file_path && item->target.file_path[0]
-                               ? item->target.file_path
-                               : item->target_file;
-        if (file && file[0]) {
-            bool seen = false;
-            for (int j = 0; j < traversal.visited_count; j++) {
-                if (traversal.visited[j].node.file_path &&
-                    strcmp(traversal.visited[j].node.file_path, file) == 0) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                affected_files++;
-            }
-        }
     }
 
     cbm_impact_summary_t risk_counts = cbm_build_impact_summary(
-        traversal.visited, traversal.visited_count, traversal.edges, traversal.edge_count);
+        traversal.visited, visible.visited_count, traversal.edges, traversal.edge_count);
     risk_counts.critical += cross_impact_count;
     cross_service = cross_service || risk_counts.has_cross_service;
 
@@ -6691,7 +6473,7 @@ static char *impact_analysis_result(cbm_store_t *store, const char *query, const
                                    ? target_key + strlen("file:")
                                    : (roots[0].name ? roots[0].name : target_key);
     char summary_text[CBM_SZ_1K];
-    int affected_node_count = traversal.visited_count + cross_impact_count;
+    int affected_node_count = visible.visited_count + cross_impact_count;
     if (affected_node_count == 0) {
         snprintf(
             summary_text, sizeof(summary_text),
@@ -6749,9 +6531,9 @@ static char *impact_analysis_result(cbm_store_t *store, const char *query, const
     yyjson_mut_obj_add_val(doc, root, "summary", summary);
 
     yyjson_mut_val *impacts = yyjson_mut_arr(doc);
-    for (int i = 0; i < traversal.visited_count; i++) {
+    for (int i = 0; i < visible.visited_count; i++) {
         const cbm_node_hop_t *hop = &traversal.visited[i];
-        const cbm_edge_info_t *edge = impact_evidence_edge(&traversal, roots, root_count, hop);
+        const cbm_edge_info_t *edge = i < traversal.edge_count ? &traversal.edges[i] : NULL;
         yyjson_mut_val *item = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, item, "id", hop->node.id);
         yyjson_mut_obj_add_str(doc, item, "name", hop->node.name ? hop->node.name : "");
@@ -9586,7 +9368,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
-    if (!use_regex && strchr(pattern, ' ')) {
+    if (!use_regex && strpbrk(pattern, " \t")) {
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = malloc(plen * 3 + 1);
@@ -9910,13 +9692,55 @@ static cbm_changed_hunk_t *detect_read_changed_hunks(const char *root_path, cons
     return hunks;
 }
 
+/* During a review retain the exact nodes selected by the diff hunks. A second
+ * lookup by file and short name is both expensive and ambiguous for overloads.
+ * The name table borrows strings owned by nodes until collection finishes. */
+typedef struct {
+    cbm_node_t *nodes;
+    int count;
+    int capacity;
+    CBMHashTable *names;
+    bool incomplete;
+} review_roots_t;
+
+static void review_add_root(review_roots_t *roots, cbm_node_t *node) {
+    if (roots->incomplete || cbm_ht_has(roots->names, node->qualified_name)) {
+        return;
+    }
+    if (roots->count == roots->capacity) {
+        size_t cap = roots->capacity ? (size_t)roots->capacity * 2 : 16;
+        cbm_node_t *grown = cap <= INT_MAX && cap <= SIZE_MAX / sizeof(*grown)
+                                ? realloc(roots->nodes, cap * sizeof(*grown))
+                                : NULL;
+        if (!grown) {
+            roots->incomplete = true;
+            return;
+        }
+        roots->nodes = grown;
+        roots->capacity = (int)cap;
+    }
+    cbm_ht_set(roots->names, node->qualified_name, roots);
+    if (!cbm_ht_has(roots->names, node->qualified_name)) {
+        roots->incomplete = true;
+        return;
+    }
+    roots->nodes[roots->count++] = *node;
+    memset(node, 0, sizeof(*node));
+}
+
 /* Find symbols defined in a file and add them to the impacted array. */
 static void detect_add_impacted_symbols(cbm_store_t *store, const char *project, const char *file,
                                         const cbm_changed_hunk_t *hunks, int hunk_count,
-                                        yyjson_mut_doc *doc, yyjson_mut_val *impacted) {
+                                        yyjson_mut_doc *doc, yyjson_mut_val *impacted,
+                                        review_roots_t *review) {
     cbm_node_t *nodes = NULL;
     int ncount = 0;
-    cbm_store_find_nodes_by_file(store, project, file, &nodes, &ncount);
+    if (cbm_store_find_nodes_by_file(store, project, file, &nodes, &ncount) != CBM_STORE_OK) {
+        if (review) {
+            review->incomplete = true;
+        }
+        return;
+    }
 
     bool scope_to_hunks = false;
     for (int h = 0; h < hunk_count; h++) {
@@ -9937,6 +9761,10 @@ static void detect_add_impacted_symbols(cbm_store_t *store, const char *project,
     for (int i = 0; i < ncount; i++) {
         if (detect_is_symbol_label(nodes[i].label)) {
             if (scope_to_hunks && !cbm_detect_node_in_hunks(&nodes[i], hunks, hunk_count, file)) {
+                continue;
+            }
+            if (review) {
+                review_add_root(review, &nodes[i]);
                 continue;
             }
             yyjson_mut_val *item = yyjson_mut_obj(doc);
@@ -9966,7 +9794,8 @@ static char *detect_changes_error_result(const char *hint, int depth) {
     return result;
 }
 
-static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
+static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args,
+                                   review_roots_t *review) {
     char *project = get_project_arg(args);
     char *base_branch = cbm_mcp_get_string_arg(args, "base_branch");
     char *since = cbm_mcp_get_string_arg(args, "since");
@@ -10172,8 +10001,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         file_count++;
 
         if (want_symbols) {
-            detect_add_impacted_symbols(store, project, path_line, hunks, hunk_count, doc,
-                                        impacted);
+            detect_add_impacted_symbols(store, project, path_line, hunks, hunk_count, doc, impacted,
+                                        review);
         }
     }
     int git_status = cbm_pclose(fp);
@@ -10798,7 +10627,9 @@ static char *handle_review_change(cbm_mcp_server_t *srv, const char *args) {
 
     /* Keep Git semantics in one place: detect_changes owns ref validation,
      * merge-base comparison, worktree status, and changed-line scoping. */
-    char *detect_response = handle_detect_changes(srv, args);
+    review_roots_t origins = {.names = cbm_ht_create(0)};
+    char *detect_response = handle_detect_changes(srv, args, &origins);
+    cbm_ht_free(origins.names);
     yyjson_doc *detect_doc = NULL;
     bool detect_error = true;
     yyjson_val *detected = review_payload(detect_response, &detect_doc, &detect_error);
@@ -10808,6 +10639,7 @@ static char *handle_review_change(cbm_mcp_server_t *srv, const char *args) {
     if (!doc || !root) {
         yyjson_mut_doc_free(doc);
         yyjson_doc_free(detect_doc);
+        cbm_store_free_nodes(origins.nodes, origins.count);
         free(detect_response);
         free(project);
         free(evidence_level);
@@ -10833,6 +10665,7 @@ static char *handle_review_change(cbm_mcp_server_t *srv, const char *args) {
     if (!json_ok) {
         yyjson_mut_doc_free(doc);
         yyjson_doc_free(detect_doc);
+        cbm_store_free_nodes(origins.nodes, origins.count);
         free(detect_response);
         free(project);
         free(evidence_level);
@@ -10896,182 +10729,110 @@ static char *handle_review_change(cbm_mcp_server_t *srv, const char *args) {
     }
 
     cbm_store_t *store = resolve_store(srv, project);
-    int64_t *root_ids = NULL;
-    int root_count = 0;
-    int64_t *impact_ids = NULL;
-    int impact_id_count = 0;
+    int root_count = !detect_error && store && detected ? origins.count : 0;
     int direct_count = 0;
     int indirect_count = 0;
     int impact_test_count = 0;
     int impact_entry_count = 0;
     int affected_file_count = 0;
     bool cross_service = false;
-    bool impact_truncated = false;
-    char **affected_files = NULL;
-    int affected_file_names = 0;
+    bool impact_failed = origins.incomplete;
 
-    if (!detect_error && store && detected) {
-        yyjson_val *symbols = yyjson_obj_get(detected, "impacted_symbols");
-        size_t idx, max;
-        yyjson_val *value;
-        yyjson_arr_foreach(symbols, idx, max, value) {
-            if (!yyjson_is_obj(value)) {
-                continue;
-            }
-            const char *name = yyjson_get_str(yyjson_obj_get(value, "name"));
-            const char *file = yyjson_get_str(yyjson_obj_get(value, "file"));
-            if (!name || !file) {
-                continue;
-            }
-            cbm_node_t *nodes = NULL;
-            int node_count = 0;
-            cbm_store_find_nodes_by_file(store, project, file, &nodes, &node_count);
-            for (int ni = 0; ni < node_count; ni++) {
-                cbm_node_t *node = &nodes[ni];
-                if (!node->name || strcmp(node->name, name) != 0 ||
-                    !detect_is_symbol_label(node->label)) {
-                    continue;
-                }
-                bool root_seen = false;
-                for (int ri = 0; ri < root_count; ri++) {
-                    if (root_ids[ri] == node->id) {
-                        root_seen = true;
-                        break;
-                    }
-                }
-                if (root_seen) {
-                    continue;
-                }
-                int64_t *grown_root_ids =
-                    realloc(root_ids, (size_t)(root_count + 1) * sizeof(*root_ids));
-                if (!grown_root_ids) {
-                    impact_truncated = true;
-                    break;
-                }
-                root_ids = grown_root_ids;
-                root_ids[root_count++] = node->id;
-                yyjson_mut_val *symbol = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_int(doc, symbol, "id", node->id);
-                yyjson_mut_obj_add_strcpy(doc, symbol, "name", node->name);
-                yyjson_mut_obj_add_strcpy(doc, symbol, "qualified_name",
-                                          node->qualified_name ? node->qualified_name : "");
-                yyjson_mut_obj_add_strcpy(doc, symbol, "label", node->label ? node->label : "");
-                yyjson_mut_obj_add_strcpy(doc, symbol, "file_path", file);
-                yyjson_mut_obj_add_int(doc, symbol, "start_line", node->start_line);
-                yyjson_mut_obj_add_int(doc, symbol, "end_line", node->end_line);
-                yyjson_mut_arr_add_val(changed_symbols_out, symbol);
-                public_api = public_api || review_public_symbol(node);
-                complexity_signal = complexity_signal || review_complexity_signal(node);
-
-                int max_results = token_budget / 120;
-                if (max_results < 16) {
-                    max_results = 16;
-                }
-                if (max_results > IMPACT_DEFAULT_LIMIT) {
-                    max_results = IMPACT_DEFAULT_LIMIT;
-                }
-                cbm_traverse_result_t traversal = {0};
-                int bfs_rc =
-                    cbm_store_bfs(store, node->id, "inbound", IMPACT_EDGE_TYPES,
-                                  (int)(sizeof(IMPACT_EDGE_TYPES) / sizeof(IMPACT_EDGE_TYPES[0])),
-                                  depth, max_results, &traversal);
-                if (bfs_rc != CBM_STORE_OK) {
-                    cbm_store_traverse_free(&traversal);
-                    continue;
-                }
-                if (traversal.visited_count >= max_results) {
-                    impact_truncated = true;
-                }
-                for (int vi = 0; vi < traversal.visited_count; vi++) {
-                    cbm_node_hop_t *hop = &traversal.visited[vi];
-                    if (hop->node.id == node->id) {
-                        continue;
-                    }
-                    bool seen = false;
-                    for (int ii = 0; ii < impact_id_count; ii++) {
-                        if (impact_ids[ii] == hop->node.id) {
-                            seen = true;
-                            break;
-                        }
-                    }
-                    if (seen) {
-                        continue;
-                    }
-                    int64_t *grown_impact_ids =
-                        realloc(impact_ids, (size_t)(impact_id_count + 1) * sizeof(*impact_ids));
-                    if (!grown_impact_ids) {
-                        impact_truncated = true;
-                        break;
-                    }
-                    impact_ids = grown_impact_ids;
-                    impact_ids[impact_id_count++] = hop->node.id;
-                    if (hop->hop == 1) {
-                        direct_count++;
-                    } else {
-                        indirect_count++;
-                    }
-                    if (cbm_is_test_file_path(hop->node.file_path)) {
-                        impact_test_count++;
-                        if (include_tests && hop->node.file_path) {
-                            yyjson_mut_arr_add_strcpy(doc, tests_out, hop->node.file_path);
-                        }
-                    }
-                    if (impact_node_is_entry(&hop->node)) {
-                        impact_entry_count++;
-                    }
-                    if (hop->node.project && strcmp(hop->node.project, project) != 0) {
-                        cross_service = true;
-                    }
-                    if (hop->node.file_path) {
-                        bool file_seen = false;
-                        for (int fi = 0; fi < affected_file_names; fi++) {
-                            if (strcmp(affected_files[fi], hop->node.file_path) == 0) {
-                                file_seen = true;
-                                break;
-                            }
-                        }
-                        if (!file_seen) {
-                            char **grown_files =
-                                realloc(affected_files, (size_t)(affected_file_names + 1) *
-                                                            sizeof(*affected_files));
-                            if (!grown_files) {
-                                impact_truncated = true;
-                                break;
-                            }
-                            affected_files = grown_files;
-                            affected_files[affected_file_names] = heap_strdup(hop->node.file_path);
-                            if (!affected_files[affected_file_names]) {
-                                impact_truncated = true;
-                                break;
-                            }
-                            affected_file_names++;
-                        }
-                    }
-                    yyjson_mut_val *impact = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_int(doc, impact, "id", hop->node.id);
-                    yyjson_mut_obj_add_strcpy(doc, impact, "name",
-                                              hop->node.name ? hop->node.name : "");
-                    yyjson_mut_obj_add_strcpy(doc, impact, "qualified_name",
-                                              hop->node.qualified_name ? hop->node.qualified_name
-                                                                       : "");
-                    yyjson_mut_obj_add_strcpy(doc, impact, "label",
-                                              hop->node.label ? hop->node.label : "");
-                    yyjson_mut_obj_add_strcpy(doc, impact, "file_path",
-                                              hop->node.file_path ? hop->node.file_path : "");
-                    yyjson_mut_obj_add_int(doc, impact, "hop", hop->hop);
-                    yyjson_mut_obj_add_strcpy(doc, impact, "risk",
-                                              impact_risk_code(cbm_hop_to_risk(hop->hop)));
-                    yyjson_mut_obj_add_strcpy(doc, impact, "changed_by",
-                                              node->qualified_name ? node->qualified_name
-                                                                   : node->name);
-                    yyjson_mut_arr_add_val(impacts_out, impact);
-                }
-                cbm_store_traverse_free(&traversal);
-            }
-            cbm_store_free_nodes(nodes, node_count);
-        }
+    for (int i = 0; i < root_count; i++) {
+        const cbm_node_t *node = &origins.nodes[i];
+        yyjson_mut_val *symbol = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, symbol, "id", node->id);
+        yyjson_mut_obj_add_strcpy(doc, symbol, "name", node->name);
+        yyjson_mut_obj_add_strcpy(doc, symbol, "qualified_name", node->qualified_name);
+        yyjson_mut_obj_add_strcpy(doc, symbol, "label", node->label);
+        yyjson_mut_obj_add_strcpy(doc, symbol, "file_path", node->file_path ? node->file_path : "");
+        yyjson_mut_obj_add_int(doc, symbol, "start_line", node->start_line);
+        yyjson_mut_obj_add_int(doc, symbol, "end_line", node->end_line);
+        yyjson_mut_arr_add_val(changed_symbols_out, symbol);
+        public_api = public_api || review_public_symbol(node);
+        complexity_signal = complexity_signal || review_complexity_signal(node);
     }
-    affected_file_count = affected_file_names;
+
+    /* The token budget covers the whole review. A separate traversal per
+     * symbol used to multiply it and let indirect hits mask direct ones. */
+    int max_results = token_budget / 120;
+    if (max_results < 16) {
+        max_results = 16;
+    }
+    if (max_results > IMPACT_DEFAULT_LIMIT) {
+        max_results = IMPACT_DEFAULT_LIMIT;
+    }
+    cbm_bfs_options_t opts = {
+        .direction = "inbound",
+        .edge_types = IMPACT_EDGE_TYPES,
+        .edge_type_count = (int)(sizeof(IMPACT_EDGE_TYPES) / sizeof(IMPACT_EDGE_TYPES[0])),
+        .max_depth = depth,
+        .max_results = max_results,
+        .exclude_roots = true,
+        .edges = CBM_BFS_TREE,
+    };
+    cbm_traverse_result_t traversal = {0};
+    if (root_count &&
+        cbm_store_traverse(store, origins.nodes, root_count, &opts, &traversal) != CBM_STORE_OK) {
+        impact_failed = true;
+    }
+    bool impact_truncated = traversal.truncated;
+    int impact_id_count = traversal.visited_count;
+    affected_file_count = impact_count_files(&traversal, NULL, 0);
+    if (affected_file_count < 0) {
+        impact_failed = true;
+        affected_file_count = 0;
+    }
+    for (int i = 0; i < traversal.visited_count; i++) {
+        const cbm_node_hop_t *hop = &traversal.visited[i];
+        const cbm_node_t *node = &origins.nodes[hop->root_index];
+        if (hop->hop == 1) {
+            direct_count++;
+        } else {
+            indirect_count++;
+        }
+        if (cbm_is_test_file_path(hop->node.file_path)) {
+            impact_test_count++;
+            if (include_tests && hop->node.file_path) {
+                yyjson_mut_arr_add_strcpy(doc, tests_out, hop->node.file_path);
+            }
+        }
+        if (impact_node_is_entry(&hop->node)) {
+            impact_entry_count++;
+        }
+        const char *type = traversal.edges[i].type;
+        if ((hop->node.project && strcmp(hop->node.project, project) != 0) ||
+            strcmp(type, "HTTP_CALLS") == 0 || strcmp(type, "ASYNC_CALLS") == 0) {
+            cross_service = true;
+        }
+        yyjson_mut_val *impact = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, impact, "id", hop->node.id);
+        yyjson_mut_obj_add_strcpy(doc, impact, "name", hop->node.name ? hop->node.name : "");
+        yyjson_mut_obj_add_strcpy(doc, impact, "qualified_name",
+                                  hop->node.qualified_name ? hop->node.qualified_name : "");
+        yyjson_mut_obj_add_strcpy(doc, impact, "label", hop->node.label ? hop->node.label : "");
+        yyjson_mut_obj_add_strcpy(doc, impact, "file_path",
+                                  hop->node.file_path ? hop->node.file_path : "");
+        yyjson_mut_obj_add_int(doc, impact, "hop", hop->hop);
+        yyjson_mut_obj_add_strcpy(doc, impact, "risk", impact_risk_code(cbm_hop_to_risk(hop->hop)));
+        yyjson_mut_obj_add_strcpy(doc, impact, "changed_by", node->qualified_name);
+        yyjson_mut_arr_add_val(impacts_out, impact);
+    }
+    cbm_store_traverse_free(&traversal);
+    cbm_store_free_nodes(origins.nodes, origins.count);
+
+    if (impact_failed) {
+        for (int i = 0; i < changed_path_count; i++) {
+            free(changed_paths[i]);
+        }
+        free(changed_paths);
+        yyjson_mut_doc_free(doc);
+        yyjson_doc_free(detect_doc);
+        free(detect_response);
+        free(project);
+        free(evidence_level);
+        return cbm_mcp_text_result("review_change could not complete impact analysis", true);
+    }
 
     bool rule_block = false;
     bool rule_warn = false;
@@ -11375,12 +11136,6 @@ static char *handle_review_change(cbm_mcp_server_t *srv, const char *args) {
         free(changed_paths[i]);
     }
     free(changed_paths);
-    for (int i = 0; i < affected_file_names; i++) {
-        free(affected_files[i]);
-    }
-    free(affected_files);
-    free(root_ids);
-    free(impact_ids);
     yyjson_doc_free(detect_doc);
     free(detect_response);
     free(project);
@@ -12001,7 +11756,7 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
         return handle_update_document_review(srv, args_json);
     }
     if (strcmp(tool_name, "detect_changes") == 0) {
-        return handle_detect_changes(srv, args_json);
+        return handle_detect_changes(srv, args_json, NULL);
     }
     if (strcmp(tool_name, "manage_adr") == 0) {
         return handle_manage_adr(srv, args_json);

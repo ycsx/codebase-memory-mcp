@@ -128,6 +128,7 @@ EXTRACTION_SRCS = \
     $(CBM_DIR)/extract_calls.c \
     $(CBM_DIR)/extract_imports.c \
     $(CBM_DIR)/extract_usages.c \
+    $(CBM_DIR)/extract_js_bindings.c \
     $(CBM_DIR)/extract_unified.c \
     $(CBM_DIR)/extract_semantic.c \
     $(CBM_DIR)/extract_type_refs.c \
@@ -230,6 +231,7 @@ PIPELINE_SRCS = \
     src/pipeline/pass_complexity.c \
     src/pipeline/pass_cross_repo.c \
     src/pipeline/artifact.c \
+    src/pipeline/namespace_map.c \
     src/pipeline/pass_pkgmap.c
 
 # SimHash / MinHash module
@@ -700,6 +702,10 @@ TS_RUNTIME_OBJ_PROD = $(BUILD_DIR)/prod_ts_runtime.o
 LSP_OBJ_PROD = $(BUILD_DIR)/prod_lsp_all.o
 PP_OBJ_PROD = $(BUILD_DIR)/prod_preprocessor.o
 
+# The COBOL wrapper includes the external scanner directly. Recompile it
+# after a scanner fix even when the grammar wrapper did not change.
+$(BUILD_DIR)/grammar_cobol.o $(BUILD_DIR)/prod_grammar_cobol.o $(BUILD_DIR)/tsan_grammar_cobol.o: $(CBM_DIR)/vendored/grammars/cobol/scanner.c
+
 $(BUILD_DIR)/prod_%.o: $(CBM_DIR)/%.c | $(BUILD_DIR)
 	$(CC) $(GRAMMAR_CFLAGS) -c -o $@ $<
 
@@ -737,6 +743,23 @@ $(CBM_BIN): $(MAIN_SRC) $(PROD_SRCS) $(EXTRACTION_SRCS) $(AC_LZ4_SRCS) $(ZSTD_SR
 
 cbm: $(CBM_BIN)
 	@echo "Built: $(CBM_BIN)"
+
+# Isolated graph microbenchmarks. Keep the generator and timing out of normal tests.
+GRAPH_BENCH = $(BUILD_DIR)/bench-graph$(CBM_EXE_SUFFIX)
+GRAPH_BENCH_SRCS = scripts/benchmark-graph-core.c $(STORE_SRCS) $(CYPHER_SRCS) $(FOUNDATION_SRCS) $(YYJSON_SRC) \
+                   src/pipeline/namespace_map.c src/pipeline/fqn.c
+GRAPH_BENCH_OBJS = $(SQLITE3_OBJ_PROD) $(TRE_OBJ_PROD) $(TS_RUNTIME_OBJ_PROD) $(MIMALLOC_OBJ_PROD)
+GRAPH_BENCH_GC = -Wl,--gc-sections
+ifeq ($(shell uname -s),Darwin)
+GRAPH_BENCH_GC = -Wl,-dead_strip
+endif
+$(GRAPH_BENCH): $(GRAPH_BENCH_SRCS) $(GRAPH_BENCH_OBJS) src/store/store.h src/cypher/cypher.h src/pipeline/pipeline_internal.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS_PROD) -ffunction-sections -fdata-sections $(GRAPH_BENCH_GC) -o $@ \
+		$(GRAPH_BENCH_SRCS) $(GRAPH_BENCH_OBJS) $(LDFLAGS)
+
+.PHONY: bench-graph
+bench-graph: $(GRAPH_BENCH)
+	$(GRAPH_BENCH)
 
 # ── Build with embedded UI (requires Node.js) ───────────────────
 

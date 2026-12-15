@@ -48,6 +48,13 @@ typedef struct {
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
 } WalkState;
 
+// Temporary lexical state, allocated only for JS/TS and released after the walk.
+typedef struct cbm_js_bindings cbm_js_bindings_t;
+cbm_js_bindings_t *cbm_js_bindings_new(CBMLanguage language);
+void cbm_js_bindings_visit(cbm_js_bindings_t *js, const CBMExtractCtx *ctx, TSNode node,
+                           uint32_t depth, int first_call);
+void cbm_js_bindings_finish(cbm_js_bindings_t *js, CBMFileResult *result);
+
 // Per-node handler prototypes. Each is called once per node during the
 // unified cursor walk, replacing the old recursive walk_* functions.
 void handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);

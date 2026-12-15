@@ -88,39 +88,6 @@ static char *ri_slurp(const char *path) {
     return buf;
 }
 
-/* Index the files already written under lp->tmpdir through the production MCP
- * flow, capturing the raw response. Returns the opened graph store (NULL on
- * failure). Mirrors repro_harness.h's rh_open_indexed but keeps the response so
- * we can assert on skipped_count / skipped[] / logfile. */
-static cbm_store_t *ri_index_capture(RProj *lp, char **out_resp) {
-    lp->project = cbm_project_name_from_path(lp->tmpdir);
-    if (!lp->project) {
-        return NULL;
-    }
-    const char *home = getenv("HOME");
-    if (!home) {
-        home = "/tmp";
-    }
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/codebase-memory-mcp", home);
-    cbm_mkdir(cache_dir);
-    snprintf(lp->dbpath, sizeof(lp->dbpath), "%s/%s.db", cache_dir, lp->project);
-    unlink(lp->dbpath);
-    lp->srv = cbm_mcp_server_new(NULL);
-    if (!lp->srv) {
-        return NULL;
-    }
-    char args[700];
-    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp->tmpdir);
-    char *resp = cbm_mcp_handle_tool(lp->srv, "index_repository", args);
-    if (out_resp) {
-        *out_resp = resp;
-    } else if (resp) {
-        free(resp);
-    }
-    return cbm_store_open_path(lp->dbpath);
-}
-
 /* ── Tests ──────────────────────────────────────────────────────── */
 
 /* INV(oversized-reported): with the size cap set LOW, indexing a repo that
@@ -136,7 +103,7 @@ static cbm_store_t *ri_index_capture(RProj *lp, char **out_resp) {
 TEST(index_oversized_file_reported) {
     RProj lp;
     memset(&lp, 0, sizeof(lp));
-    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "%s/cbm_resil_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(lp.tmpdir)) {
         FAIL("mkdtemp failed");
     }
@@ -152,7 +119,7 @@ TEST(index_oversized_file_reported) {
     cbm_setenv("CBM_INDEX_LOG", logpath, 1);        /* deterministic logfile path */
 
     char *resp = NULL;
-    cbm_store_t *store = ri_index_capture(&lp, &resp);
+    cbm_store_t *store = rh_open_indexed_capture(&lp, &resp);
 
     /* Unset env IMMEDIATELY (before any assert can bail) so a low cap never
      * leaks into other tests in this process — cbm_max_file_bytes() reads env
@@ -227,7 +194,7 @@ TEST(index_oversized_file_reported) {
 TEST(index_clean_run_no_logfile) {
     RProj lp;
     memset(&lp, 0, sizeof(lp));
-    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "%s/cbm_resil_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(lp.tmpdir)) {
         FAIL("mkdtemp failed");
     }
@@ -241,7 +208,7 @@ TEST(index_clean_run_no_logfile) {
     cbm_unsetenv("CBM_INDEX_LOG");
 
     char *resp = NULL;
-    cbm_store_t *store = ri_index_capture(&lp, &resp);
+    cbm_store_t *store = rh_open_indexed_capture(&lp, &resp);
     if (!resp) {
         FAIL("no MCP response");
     }
@@ -291,7 +258,7 @@ TEST(index_clean_run_no_logfile) {
 TEST(index_parse_partial_reported) {
     RProj lp;
     memset(&lp, 0, sizeof(lp));
-    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "%s/cbm_resil_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(lp.tmpdir)) {
         FAIL("mkdtemp failed");
     }
@@ -315,7 +282,7 @@ TEST(index_parse_partial_reported) {
     cbm_setenv("CBM_INDEX_LOG", logpath, 1);
 
     char *resp = NULL;
-    cbm_store_t *store = ri_index_capture(&lp, &resp);
+    cbm_store_t *store = rh_open_indexed_capture(&lp, &resp);
     cbm_unsetenv("CBM_INDEX_LOG");
 
     if (!resp) {
@@ -452,7 +419,7 @@ TEST(index_parse_partial_reported) {
 TEST(index_parse_partial_clears_on_fix) {
     RProj lp;
     memset(&lp, 0, sizeof(lp));
-    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "%s/cbm_resil_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(lp.tmpdir)) {
         FAIL("mkdtemp failed");
     }
@@ -474,7 +441,7 @@ TEST(index_parse_partial_clears_on_fix) {
     ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
 
     char *resp = NULL;
-    cbm_store_t *store = ri_index_capture(&lp, &resp);
+    cbm_store_t *store = rh_open_indexed_capture(&lp, &resp);
     if (!resp) {
         FAIL("no MCP response");
     }
@@ -535,7 +502,7 @@ TEST(index_parse_partial_clears_on_fix) {
 TEST(index_not_indexed_by_design_reported) {
     RProj lp;
     memset(&lp, 0, sizeof(lp));
-    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+    snprintf(lp.tmpdir, sizeof(lp.tmpdir), "%s/cbm_resil_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(lp.tmpdir)) {
         FAIL("mkdtemp failed");
     }
@@ -550,7 +517,7 @@ TEST(index_not_indexed_by_design_reported) {
     ri_write_text(gen_dir, "gen.py", "def generated():\n    return 3\n");
 
     char *resp = NULL;
-    cbm_store_t *store = ri_index_capture(&lp, &resp);
+    cbm_store_t *store = rh_open_indexed_capture(&lp, &resp);
     if (!resp) {
         FAIL("no MCP response");
     }
@@ -694,15 +661,9 @@ TEST(index_relative_repo_path_canonicalized) {
         FAIL("project name derivation failed");
     }
 
-    const char *home = getenv("HOME");
-    if (!home) {
-        home = "/tmp";
+    if (!rh_prepare_db(&lp)) {
+        FAIL("cannot resolve test database path");
     }
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/codebase-memory-mcp", home);
-    cbm_mkdir(cache_dir);
-    snprintf(lp.dbpath, sizeof(lp.dbpath), "%s/%s.db", cache_dir, lp.project);
-    unlink(lp.dbpath);
 
     lp.srv = cbm_mcp_server_new(NULL);
     if (!lp.srv) {

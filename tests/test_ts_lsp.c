@@ -3836,7 +3836,52 @@ TEST(tslsp_nested_class_resolution) {
 
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
+TEST(tslsp_type_budget_windows_and_exhaustion) {
+    /* Non-TS definitions arm the registry budget without spending it. */
+    enum { NDEFS = 40000 };
+    CBMLSPDef *defs = calloc(NDEFS, sizeof(*defs));
+    ASSERT_NOT_NULL(defs);
+    for (int i = 0; i < NDEFS; i++) {
+        defs[i].lang = CBM_LANG_PHP;
+    }
+    const char *old = getenv("CBM_TS_TYPE_BUDGET");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_unsetenv("CBM_TS_TYPE_BUDGET");
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    bool built = cbm_ts_build_cross_registry(&arena, defs, NDEFS) != NULL;
+    int64_t remaining = cbm_ts_lsp_test_budget_remaining();
+    cbm_arena_destroy(&arena);
+    free(defs);
+
+    cbm_setenv("CBM_TS_TYPE_BUDGET", "3000000000", 1);
+    cbm_arena_init(&arena);
+    cbm_ts_build_cross_registry(&arena, NULL, 0);
+    int64_t overridden = cbm_ts_lsp_test_budget_remaining();
+    cbm_arena_destroy(&arena);
+
+    cbm_setenv("CBM_TS_TYPE_BUDGET", "1", 1);
+    const char *src = "function f(a: VeryLongParameterType, b: Foo): Result { return b; }\n";
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_TYPESCRIPT, "p",
+                                        "test.ts", 0, NULL, NULL);
+    int64_t exhausted = cbm_ts_lsp_test_budget_remaining();
+    if (saved) {
+        cbm_setenv("CBM_TS_TYPE_BUDGET", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_TS_TYPE_BUDGET");
+    }
+    ASSERT(built);
+    ASSERT_NOT_NULL(r);
+    cbm_free_result(r);
+    ASSERT_EQ(remaining, 1000000 + (int64_t)NDEFS * 1024 * 64);
+    ASSERT_EQ(overridden, INT64_C(3000000000));
+    ASSERT_EQ(exhausted, 0);
+    PASS();
+}
+
 SUITE(ts_lsp) {
+    RUN_TEST(tslsp_type_budget_windows_and_exhaustion);
     /* Smoke (Phase 1) */
     RUN_TEST(tslsp_smoke_empty_file);
     RUN_TEST(tslsp_smoke_minimal_function);
